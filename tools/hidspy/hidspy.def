@@ -1,0 +1,9 @@
+LIBRARY hid
+EXPORTS
+    HidD_SetFeature
+    HidD_GetFeature
+    HidD_GetAttributes
+    HidD_GetPreparsedData
+    HidP_GetCaps
+    HidD_FreePreparsedData
+    HidD_GetHidGuid

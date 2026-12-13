@@ -1,0 +1,26 @@
+[package]
+name = "battery-lobby"
+version = "0.1.0"
+edition = "2021"
+description = "Tray app that shows the battery of 2.4 GHz devices"
+
+[[bin]]
+name = "BatteryLobby"
+path = "src/main.rs"
+
+[[bin]]
+name = "probe"
+path = "src/bin/probe.rs"
+
+[[bin]]
+name = "pstune"
+path = "src/bin/pstune.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

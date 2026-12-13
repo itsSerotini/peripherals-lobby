@@ -1,1 +1,6 @@
 handoff.md
+
+# Build
+/target/
+# Local build settings (e.g. target-dir outside OneDrive)
+.cargo/config.toml

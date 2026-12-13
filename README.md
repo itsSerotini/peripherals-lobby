@@ -86,24 +86,19 @@ git clone https://github.com/itsSerotini/peripherals-lobby.git
 cd peripherals-lobby
 ```
 
-1. **Ajuste a pasta de build.** O arquivo `.cargo/config.toml` aponta o `target-dir` para um caminho
-   fixo de outra máquina. Edite para um caminho seu ou remova a seção `[build]` para usar `.\target`.
-
-2. **Compile:**
+1. **Compile:**
 
    ```powershell
    cargo build --release
    ```
 
-3. **Copie os executáveis para `dist\`** (o instalador lê de lá):
+2. **Copie os executáveis para `dist\`** (o instalador lê de lá):
 
    ```powershell
-   Copy-Item <TARGET_DIR>\release\PeripheralsLobby.exe, <TARGET_DIR>\release\probe.exe, <TARGET_DIR>\release\pstune.exe .\dist\ -Force
+   Copy-Item .\target\release\PeripheralsLobby.exe, .\target\release\probe.exe, .\target\release\pstune.exe .\dist\ -Force
    ```
 
-   `<TARGET_DIR>` é a pasta definida no passo 1 (ou `.\target`).
-
-4. **Instale e inicie:**
+3. **Instale e inicie:**
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -165,7 +160,6 @@ pstune.exe set <req hex> <bytes hex>    # ✏️ envia um comando bruto ao PULSE
 ```text
 peripherals-lobby/
 ├── Cargo.toml              # pacote e binários (PeripheralsLobby, probe, pstune)
-├── .cargo/config.toml      # pasta de build (ajuste para a sua máquina)
 ├── install.ps1             # instala em %LOCALAPPDATA%\Programs\PeripheralsLobby
 ├── dist/                   # executáveis usados pelo instalador
 ├── src/
@@ -189,9 +183,7 @@ peripherals-lobby/
 
 ---
 
-## Contribuição e licença
-
-### Contribuição
+## Contribuição
 
 1. Abra uma *issue* descrevendo o dispositivo ou o problema:
    <https://github.com/itsSerotini/peripherals-lobby/issues>.
@@ -199,18 +191,3 @@ peripherals-lobby/
    relatórios) e como o software oficial lê a bateria, se souber.
 3. Faça um fork, crie uma branch, mantenha o projeto **sem dependências externas** e envie um *pull request*.
 4. Antes de enviar, compile com `cargo build --release` e revise o visual com `--dump-icons`.
-
-[PLACEHOLDER: guia de estilo de código, testes automatizados e processo de revisão]
-
-### Licença
-
-[PLACEHOLDER: licença do projeto — ainda não definida; não há arquivo `LICENSE` no repositório]
-
----
-
-## Pendências deste README
-
-- **Licença:** escolher e adicionar um arquivo `LICENSE`.
-- **Contribuição:** definir guia de estilo, testes e processo de revisão.
-- **Build:** `.cargo/config.toml` usa um caminho fixo de máquina; considerar removê-lo do repositório.
-- **Capturas de tela:** não há imagens do painel no repositório (podem ser geradas com `--dump-icons`).

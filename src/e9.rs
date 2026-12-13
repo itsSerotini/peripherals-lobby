@@ -72,7 +72,7 @@ impl Default for E9Settings {
 #[derive(Clone, Copy, Debug)]
 pub enum Part { Dpi, Polling, Lod, Sensor, Power, Led }
 
-const REG_KEY: &str = r"Software\BatteryLobby";
+const REG_KEY: &str = r"Software\PeripheralsLobby";
 
 impl E9Settings {
     pub fn load() -> E9Settings {

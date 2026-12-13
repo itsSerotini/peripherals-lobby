@@ -140,6 +140,7 @@ extern "system" {
     pub fn TrackMouseEvent(t: *mut TRACKMOUSEEVENT) -> i32;
     pub fn GetClientRect(h: HWND, r: *mut RECT) -> i32;
     pub fn SetCapture(h: HWND) -> HWND;
+    pub fn GetKeyState(vk: i32) -> i16;
     pub fn ReleaseCapture() -> i32;
     pub fn RegisterClassExW(c: *const WNDCLASSEXW) -> u16;
     pub fn CreateWindowExW(ex: u32, cls: *const u16, name: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: HMENU, inst: isize, p: *mut c_void) -> HWND;

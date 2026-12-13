@@ -1,4 +1,4 @@
-//! Battery Lobby — one tray icon with the battery of every 2.4 GHz device.
+//! Peripherals Lobby — one tray icon with the battery of every 2.4 GHz device.
 #![windows_subsystem = "windows"]
 
 mod devices;
@@ -7,6 +7,12 @@ mod flyout;
 mod gfx;
 mod hid;
 mod icon;
+mod kb;
+mod kbmap;
+mod i18n;
+mod settings;
+
+use i18n::t;
 mod pslink;
 mod win;
 
@@ -19,11 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use win::*;
 
-const APP: &str = "BatteryLobby";
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const APP_KEY: &str = r"Software\BatteryLobby";
-const POLL_EVERY: Duration = Duration::from_secs(60);
-const LOW: u8 = 20;
+const APP_KEY: &str = r"Software\PeripheralsLobby";
 const TRAY_UID: u32 = 1;
 const MAX_PILLS: usize = 4;
 
@@ -38,8 +40,10 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 
 const ID_REFRESH: usize = 1;
-const ID_AUTOSTART: usize = 2;
+const ID_SETTINGS: usize = 2;
 const ID_EXIT: usize = 3;
+/// Settings changed in the panel (language, filters...): redraw the tray.
+const WM_RESYNC: u32 = 0x8000 + 5;
 
 #[derive(PartialEq)]
 enum Status { Loading, Connected, Disconnected }
@@ -82,24 +86,8 @@ fn now_hhmm() -> String {
     format!("{:02}:{:02}", t.wHour, t.wMinute)
 }
 
-fn exe_path() -> String {
-    let mut buf = vec![0u16; 1024];
-    let n = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), buf.len() as u32) };
-    String::from_utf16_lossy(&buf[..n as usize])
-}
-
-fn autostart_enabled() -> bool {
-    reg_get_string(RUN_KEY, APP).is_some()
-}
-
-fn set_autostart(on: bool) {
-    if on {
-        reg_set_string(RUN_KEY, APP, &format!("\"{}\"", exe_path()));
-        reg_set_dword(APP_KEY, "AutoStartDisabled", 0);
-    } else {
-        reg_delete(RUN_KEY, APP);
-        reg_set_dword(APP_KEY, "AutoStartDisabled", 1);
-    }
+fn settings_changed() {
+    unsafe { PostMessageW(HWND_G.load(Ordering::Relaxed), WM_RESYNC, 0, 0) };
 }
 
 fn light_taskbar() -> bool {
@@ -107,7 +95,7 @@ fn light_taskbar() -> bool {
 }
 
 // ---------------------------------------------------------------- persistence
-// HKCU\Software\BatteryLobby\Devices: one line per device,
+// HKCU\Software\PeripheralsLobby\Devices: one line per device,
 // key \t kind \t conn \t name \t last level \t last time
 
 fn load_known() -> Vec<Entry> {
@@ -143,7 +131,7 @@ fn worker(rx: std::sync::mpsc::Receiver<()>) {
 
         // Sleep until the next poll or an explicit refresh; coalesce bursts
         // (e.g. several WM_DEVICECHANGE in a row).
-        if rx.recv_timeout(POLL_EVERY).is_ok() {
+        if rx.recv_timeout(Duration::from_secs(settings::poll_secs() as u64)).is_ok() {
             std::thread::sleep(Duration::from_millis(1500));
             while rx.try_recv().is_ok() {}
         }
@@ -168,6 +156,29 @@ fn audio_worker(rx: std::sync::mpsc::Receiver<pslink::AudioCmd>) {
             *HEADSET.lock().unwrap() = Some(p.read_settings());
             unsafe { PostMessageW(HWND_G.load(Ordering::Relaxed), WM_HEADSET, 0, 0) };
         }
+    }
+}
+
+static KB_TX: OnceLock<Sender<kb::KbCmd>> = OnceLock::new();
+static KB_EVENTS: Mutex<Vec<kb::KbEvent>> = Mutex::new(Vec::new());
+const WM_KB: u32 = 0x8000 + 4;
+
+fn post_kb(ev: kb::KbEvent) {
+    KB_EVENTS.lock().unwrap().push(ev);
+    unsafe { PostMessageW(HWND_G.load(Ordering::Relaxed), WM_KB, 0, 0) };
+}
+
+/// Keyboard settings thread (reads/writes the FUN60 through its dongle).
+fn kb_worker(rx: std::sync::mpsc::Receiver<kb::KbCmd>) {
+    while let Ok(cmd) = rx.recv() {
+        let ev = kb::handle(cmd, &post_kb);
+        post_kb(ev);
+    }
+}
+
+fn send_kb(cmd: kb::KbCmd) {
+    if let Some(tx) = KB_TX.get() {
+        let _ = tx.send(cmd);
     }
 }
 
@@ -213,20 +224,20 @@ fn remove_device(key: String) {
 // ---------------------------------------------------------------- tray
 
 fn tooltip(ui: &Ui) -> String {
-    let mut s = String::from("Battery Lobby");
+    let mut s = String::from("Peripherals Lobby");
     let mut any = false;
     for e in ui.entries.iter().filter(|e| e.status == Status::Connected) {
         any = true;
         let v = match e.level {
             Some(l) if !e.stale => format!("{l}%{}", if e.charging { " ⚡" } else { "" }),
             Some(l) => format!("{l}% ?"),
-            None => "sem resposta".to_string(),
+            None => t("sem resposta").to_string(),
         };
         let line = format!("\n{}  {}", e.name, v);
         if s.chars().count() + line.chars().count() > 126 { s.push_str("\n…"); break; }
         s.push_str(&line);
     }
-    if !any { s.push_str("\nNenhum dispositivo conectado"); }
+    if !any { s.push('\n'); s.push_str(t("Nenhum dispositivo conectado")); }
     s
 }
 
@@ -234,15 +245,18 @@ fn flyout_data(ui: &Ui) -> flyout::Data {
     flyout::Data {
         updated: ui.updated.clone(),
         refreshing: false,
-        rows: ui.entries.iter().map(|e| Row {
+        rows: ui.entries.iter()
+            .filter(|e| settings::show_disconnected() || e.status != Status::Disconnected)
+            .map(|e| Row {
             panel: if e.conn == Conn::PsLink { flyout::Panel::Headset }
                 else if e.key == "rx:04F3:E9AF" { flyout::Panel::Mouse }
+                else if e.key == "rx:3151" { flyout::Panel::Keyboard }
                 else { flyout::Panel::None },
             key: e.key.clone(),
             glyph: match e.kind { Kind::Mouse => flyout::G_MOUSE, Kind::Keyboard => flyout::G_KEYBOARD, Kind::Headset => flyout::G_HEADSET },
             name: e.name.clone(),
             conn_glyph: match e.conn { Conn::Rf24 => flyout::G_USB, Conn::PsLink => flyout::G_PSLINK },
-            conn: match e.conn { Conn::Rf24 => "Receptor 2.4 GHz", Conn::PsLink => "PS Link" },
+            conn: match e.conn { Conn::Rf24 => t("Receptor 2.4 GHz"), Conn::PsLink => "PS Link" },
             state: match (&e.status, e.level) {
                 (Status::Loading, _) => RowState::Loading,
                 (Status::Disconnected, l) => RowState::Disconnected { last: l.map(|l| (l, e.at.clone())) },
@@ -277,7 +291,7 @@ fn sync_tray(ui: &mut Ui, readd: bool, balloon: Option<String>) {
     fill(&mut d.szTip, &tooltip(ui));
     if let Some(text) = balloon.as_deref() {
         d.uFlags |= 0x10; // NIF_INFO
-        fill(&mut d.szInfoTitle, "Bateria baixa");
+        fill(&mut d.szInfoTitle, t("Bateria baixa"));
         fill(&mut d.szInfo, text);
         d.dwInfoFlags = 0x2; // NIIF_WARNING
     }
@@ -333,10 +347,11 @@ fn apply_scan(ui: &mut Ui) {
                 e.charging = charging;
                 e.stale = false;
                 e.at = now_hhmm();
-                if level <= LOW && !charging && !e.warned {
+                let low = settings::low_alert();
+                if low > 0 && level <= low && !charging && !e.warned {
                     e.warned = true;
                     balloons.push(format!("{}: {}%", e.name, level));
-                } else if level > LOW + 10 || charging {
+                } else if level > low + 10 || charging {
                     e.warned = false;
                 }
             }
@@ -356,12 +371,12 @@ fn apply_scan(ui: &mut Ui) {
 fn context_menu(hwnd: HWND) {
     unsafe {
         let m = CreatePopupMenu();
-        let w = hid::wide("Atualizar agora");
+        let w = hid::wide(t("Atualizar agora"));
         AppendMenuW(m, 0, ID_REFRESH, w.as_ptr());
-        let w = hid::wide("Iniciar com o Windows");
-        AppendMenuW(m, if autostart_enabled() { 0x8 } else { 0 }, ID_AUTOSTART, w.as_ptr());
+        let w = hid::wide(t("Configurações"));
+        AppendMenuW(m, 0, ID_SETTINGS, w.as_ptr());
         AppendMenuW(m, 0x800, 0, std::ptr::null()); // separator
-        let w = hid::wide("Sair");
+        let w = hid::wide(t("Sair"));
         AppendMenuW(m, 0, ID_EXIT, w.as_ptr());
 
         let mut pt = POINT::default();
@@ -372,7 +387,7 @@ fn context_menu(hwnd: HWND) {
         DestroyMenu(m);
         match cmd {
             ID_REFRESH => request_refresh(),
-            ID_AUTOSTART => set_autostart(!autostart_enabled()),
+            ID_SETTINGS => flyout::open_settings(),
             ID_EXIT => { PostMessageW(hwnd, 0x0010 /*WM_CLOSE*/, 0, 0); }
             _ => {}
         }
@@ -380,6 +395,15 @@ fn context_menu(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_KB {
+        let evs: Vec<kb::KbEvent> = std::mem::take(&mut *KB_EVENTS.lock().unwrap());
+        for ev in evs { flyout::set_kb_event(ev); }
+        return 0;
+    }
+    if m == WM_RESYNC {
+        UI.with(|c| if let Ok(mut g) = c.try_borrow_mut() { if let Some(ui) = g.as_mut() { sync_tray(ui, false, None); } });
+        return 0;
+    }
     if m == WM_HEADSET {
         if let Some(s) = HEADSET.lock().unwrap().take() { flyout::set_headset(s); }
         return 0;
@@ -450,18 +474,17 @@ fn main() {
     }
     unsafe {
         // Only one instance.
-        let name = hid::wide("Local\\BatteryLobby.SingleInstance");
+        let name = hid::wide("Local\\PeripheralsLobby.SingleInstance");
         CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
         if hid::GetLastError() == 183 { return; } // ERROR_ALREADY_EXISTS
 
         SetProcessDpiAwarenessContext(-4); // per-monitor v2
 
-        if reg_get_dword(APP_KEY, "AutoStartDisabled") != Some(1) {
-            set_autostart(true); // also keeps the path current if the exe moved
-        }
+        settings::load();
+        settings::ensure_autostart(); // also keeps the path current if the exe moved
 
         let inst = GetModuleHandleW(std::ptr::null());
-        let cls = hid::wide("BatteryLobbyWnd");
+        let cls = hid::wide("PeripheralsLobbyWnd");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, style: 0, lpfnWndProc: wndproc,
             cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: 0, hCursor: 0, hbrBackground: 0,
@@ -472,7 +495,7 @@ fn main() {
         // WM_DEVICECHANGE and TaskbarCreated broadcasts.
         let hwnd = CreateWindowExW(0x80 /*TOOLWINDOW*/, cls.as_ptr(), cls.as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, std::ptr::null_mut());
         HWND_G.store(hwnd, Ordering::Relaxed);
-        flyout::init(inst, request_refresh, remove_device, send_audio, e9::E9Settings::load(), send_e9);
+        flyout::init(inst, request_refresh, remove_device, send_audio, e9::E9Settings::load(), send_e9, send_kb, settings_changed);
         let tb = hid::wide("TaskbarCreated");
 
         let mut ui = Ui {
@@ -492,6 +515,9 @@ fn main() {
         let (atx, arx) = channel();
         let _ = AUDIO.set(atx);
         std::thread::Builder::new().stack_size(256 * 1024).spawn(move || audio_worker(arx)).unwrap();
+        let (ktx, krx) = channel();
+        let _ = KB_TX.set(ktx);
+        std::thread::Builder::new().stack_size(256 * 1024).spawn(move || kb_worker(krx)).unwrap();
         let (etx, erx) = channel();
         let _ = E9_TX.set(etx);
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || e9_worker(erx)).unwrap();

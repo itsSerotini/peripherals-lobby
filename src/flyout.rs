@@ -2,6 +2,10 @@
 //! Link app). Pages: the device list, the headset settings and the mouse
 //! settings. Hidden (not destroyed) when it loses focus.
 use crate::e9::{self, E9Settings, Part};
+use crate::kb::{KbCmd, KbEvent, Led};
+use crate::kbmap;
+use crate::i18n::t;
+use crate::settings;
 use crate::gfx::Canvas;
 use crate::hid::wide;
 use crate::pslink::{mode, AudioCmd, HeadsetSettings, CUSTOM_PRESET, EQ_MAX, EQ_MIN, MODES};
@@ -17,6 +21,7 @@ const G_REFRESH: u16 = 0xE72C;
 const G_REMOVE: u16 = 0xE711;
 const G_CHEVRON: u16 = 0xE76C;
 const G_BACK: u16 = 0xE72B;
+const G_GEAR: u16 = 0xE713;
 
 pub enum RowState {
     Loading,
@@ -62,14 +67,44 @@ pub enum Hit {
     // mouse
     MDpiLevel(usize), MDpi, MPoll(usize), MLod(u8), MAngle, MMotion, MRipple, MSleep, MWake, MLightOff,
     MLedBox, MLed(usize), MColor(usize),
+    // keyboard
+    KKey(u8), KRestore, KClear, KCat(usize), KOpt(usize), KCapture, KLedBox, KLed(usize), KBright, KSpeed, KRetry,
+    KNav(usize), KWasd, KResetAll,
+    // settings
+    Gear, SAutostart, SShowDisc, SLang(u8), SPoll(usize), SAlert(usize),
 }
 
 /// Which settings page a row opens.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Panel { None, Headset, Mouse }
+pub enum Panel { None, Headset, Mouse, Keyboard }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Main, Headset, Mouse }
+enum Page { Main, Headset, Mouse, Keyboard, Settings }
+
+#[derive(Clone, Copy, PartialEq)]
+enum KbLoad { Loading, Asleep, Ready, Failed }
+
+/// Keyboard page state.
+struct KbView {
+    load: KbLoad,
+    fnmap: Vec<[u8; 4]>,
+    led: Led,
+    sel: u8,
+    cat: usize,
+    capture: bool,
+    led_open: bool,
+    /// Shown above the keyboard while a change waits for the keyboard to wake.
+    notice: Option<&'static str>,
+    /// "Restaurar tudo" was clicked once; the next click confirms.
+    reset_armed: bool,
+}
+
+impl Default for KbView {
+    fn default() -> Self {
+        KbView { load: KbLoad::Loading, fnmap: vec![[0; 4]; 128], led: Led::default(), sel: 28, cat: 2,
+            capture: false, led_open: false, notice: None, reset_armed: false }
+    }
+}
 
 struct Fly {
     hwnd: HWND,
@@ -80,6 +115,8 @@ struct Fly {
     e9: E9Settings,
     m_title: String,
     led_open: bool,
+    kb: KbView,
+    k_title: String,
     hidden_at: u32,
     hover: Option<Hit>,
     drag: Option<Hit>,
@@ -88,6 +125,8 @@ struct Fly {
     on_remove: fn(String),
     on_audio: fn(AudioCmd),
     on_e9: fn(E9Settings, Part),
+    on_kb: fn(KbCmd),
+    on_settings: fn(),
 }
 
 thread_local! {
@@ -119,6 +158,11 @@ fn font_exists(file: &str) -> bool {
 
 // ---------------------------------------------------------------- painter
 
+/// Labels that are exactly a known UI text get translated on the way to the screen.
+fn localize(s: String) -> String {
+    match crate::i18n::tr(&s) { Some(x) => x.to_string(), None => s }
+}
+
 struct Txt { s: String, x: i32, y: i32, size: i32, weight: i32, color: u32, icon: bool, center_w: i32 }
 
 struct Painter {
@@ -146,10 +190,12 @@ impl Painter {
     fn sf(&self, v: f32) -> f32 { v * self.k }
     fn canvas(&mut self) -> Canvas<'_> { Canvas::new(self.w, self.h, &mut self.px) }
     fn text(&mut self, s: impl Into<String>, x: i32, y: i32, size: i32, weight: i32, color: u32) {
-        self.texts.push(Txt { s: s.into(), x, y, size, weight, color, icon: false, center_w: 0 });
+        let s = localize(s.into());
+        self.texts.push(Txt { s, x, y, size, weight, color, icon: false, center_w: 0 });
     }
     fn text_c(&mut self, s: impl Into<String>, x: i32, y: i32, w: i32, size: i32, weight: i32, color: u32) {
-        self.texts.push(Txt { s: s.into(), x, y, size, weight, color, icon: false, center_w: w });
+        let s = localize(s.into());
+        self.texts.push(Txt { s, x, y, size, weight, color, icon: false, center_w: w });
     }
     fn glyph(&mut self, g: u16, x: i32, y: i32, size: i32, color: u32) {
         self.texts.push(Txt { s: String::from_utf16_lossy(&[g]), x, y, size, weight: 400, color, icon: true, center_w: 0 });
@@ -243,11 +289,11 @@ fn main_height(d: &Data) -> i32 {
 
 fn render_main(p: &mut Painter, d: &Data) {
     let t_text = p.t.text;
-    p.text("Dispositivos", PAD, 16, 20, 600, t_text);
+    p.text(t("Dispositivos"), PAD, 16, 20, 600, t_text);
     let mut y = 62;
     if d.rows.is_empty() {
         let c = p.t.dim;
-        p.text("Nenhum dispositivo compatível encontrado ainda.", PAD, y + 4, 12, 400, c);
+        p.text(t("Nenhum dispositivo compatível encontrado ainda."), PAD, y + 4, 12, 400, c);
         y += 40;
     }
     for absent in [false, true] {
@@ -271,15 +317,15 @@ fn render_main(p: &mut Painter, d: &Data) {
             let (lvl, label, fill) = match &r.state {
                 RowState::Value { level, charging, stale_at } => {
                     let mut l = format!("{level}%");
-                    if *charging { l.push_str("  ·  Carregando"); }
-                    if let Some(a) = stale_at { l.push_str(&format!("  ·  visto às {a}")); }
+                    if *charging { l.push_str(&format!("  ·  {}", t("Carregando"))); }
+                    if let Some(a) = stale_at { l.push_str(&format!("  ·  {} {a}", t("visto às"))); }
                     let fill = if *charging { 0x22C55E } else if *level <= 20 { 0xEF4444 } else { p.t.sub };
                     (Some(*level), l, fill)
                 }
                 RowState::Loading => (None, "Lendo…".into(), p.t.dim),
                 RowState::NoData => (None, "Sem resposta (desligado ou dormindo)".into(), p.t.dim),
                 RowState::Disconnected { last: None } => (None, "Desconectado".into(), p.t.dim),
-                RowState::Disconnected { last: Some((l, at)) } => (Some(*l), format!("Desconectado  ·  último {l}% às {at}"), p.t.dim),
+                RowState::Disconnected { last: Some((l, at)) } => (Some(*l), format!("{}  ·  {} {l}% {} {at}", t("Desconectado"), t("último"), t("às")), p.t.dim),
             };
             if absent {
                 p.button(W - PAD - 28, y + 14, G_REMOVE, 12, Hit::Remove(idx));
@@ -300,10 +346,11 @@ fn render_main(p: &mut Painter, d: &Data) {
     y += 14;
     let status = if d.refreshing { "Atualizando…".to_string() }
         else if d.updated.is_empty() { "Lendo dispositivos…".into() }
-        else { format!("Atualizado às {}", d.updated) };
+        else { format!("{} {}", t("Atualizado às"), d.updated) };
     let c = p.t.dim;
     p.text(status, PAD, y + 8, 12, 400, c);
     p.button(W - PAD - 32, y, G_REFRESH, 16, Hit::Refresh);
+    p.button(W - PAD - 68, y, G_GEAR, 16, Hit::Gear);
 }
 
 // ---------------------------------------------------------------- headset page
@@ -336,8 +383,8 @@ fn preset_label(i: usize, name: &str) -> String {
         "Standard" | "" if i == 0 => "Padrão".into(),
         "Bass Boost" => "Graves".into(),
         "Shooter" => "Shooter".into(),
-        n if n.starts_with("Audio Mode ") => format!("Modo {}", &n[11..]),
-        "" => format!("Modo {}", i.saturating_sub(2)),
+        n if n.starts_with("Audio Mode ") => format!("{} {}", t("Modo"), &n[11..]),
+        "" => format!("{} {}", t("Modo"), i.saturating_sub(2)),
         n => n.to_string(),
     }
 }
@@ -350,13 +397,13 @@ fn render_headset(p: &mut Painter, title: &str, hs: &Hs) {
 
     let s = match hs {
         Hs::Ready(s) => s,
-        Hs::Loading => { let c = p.t.dim; p.text("Lendo ajustes do fone…", PAD, 70, 13, 400, c); return; }
-        Hs::Unavailable => { let c = p.t.dim; p.text("Fone desconectado ou indisponível.", PAD, 70, 13, 400, c); return; }
+        Hs::Loading => { let c = p.t.dim; p.text(t("Lendo ajustes do fone…"), PAD, 70, 13, 400, c); return; }
+        Hs::Unavailable => { let c = p.t.dim; p.text(t("Fone desconectado ou indisponível."), PAD, 70, 13, 400, c); return; }
     };
 
     // Equalizer presets
     let c = p.t.dim;
-    p.text("Equalizador", PAD, 62, 12, 400, c);
+    p.text(t("Equalizador"), PAD, 62, 12, 400, c);
     // Factory presets on the first row, the repurposed slots (in MODES order) on the second.
     let order = [0u32, 1, 2, MODES[0].slot, MODES[1].slot, MODES[2].slot];
     for (pos, &i) in order.iter().enumerate() {
@@ -392,11 +439,11 @@ fn render_headset(p: &mut Painter, title: &str, hs: &Hs) {
     }
     let c = p.t.dim;
     if editable {
-        p.text("Arraste as barras para ajustar", PAD, 342, 12, 400, c);
+        p.text(t("Arraste as barras para ajustar"), PAD, 342, 12, 400, c);
         let hov = p.hit(W - PAD - 78, 334, W - PAD, 362, Hit::ResetEq);
         if hov { let h = p.t.hover; p.rrect(W - PAD - 78, 334, W - PAD, 362, 6.0, h, 0.09); }
         let a = p.t.accent;
-        p.text_c("Restaurar", W - PAD - 78, 340, 78, 12, 600, a);
+        p.text_c(t("Restaurar"), W - PAD - 78, 340, 78, 12, 600, a);
     } else {
         let hint = match mode(s.preset) {
             Some(m) if !m.hint.is_empty() => m.hint,
@@ -409,9 +456,9 @@ fn render_headset(p: &mut Painter, title: &str, hs: &Hs) {
 
     // Microphone
     let c = p.t.dim;
-    p.text("Microfone", PAD, 382, 12, 400, c);
+    p.text(t("Microfone"), PAD, 382, 12, 400, c);
     let c = p.t.text;
-    p.text("Ouvir a própria voz", PAD, 406, 13, 400, c);
+    p.text(t("Ouvir a própria voz"), PAD, 406, 13, 400, c);
     let sub = p.t.sub;
     p.text_c(s.sidetone.to_string(), W - PAD - 30, 406, 30, 13, 600, sub);
     let (l, r) = (PAD + 6, W - PAD - 6);
@@ -424,7 +471,7 @@ fn render_headset(p: &mut Painter, title: &str, hs: &Hs) {
     p.rrect(tx - 4, ST_Y - 2, tx + 4, ST_Y + 6, 4.0, 0xFFFFFF, 1.0);
 
     let c = p.t.text;
-    p.text("Microfone mudo", PAD, 464, 13, 400, c);
+    p.text(t("Microfone mudo"), PAD, 464, 13, 400, c);
     let (sx0, sy0) = (W - PAD - 40, 464);
     p.hit(sx0 - 8, sy0 - 6, W - PAD + 4, sy0 + 26, Hit::Mute);
     if s.mic_muted {
@@ -507,7 +554,7 @@ fn render_mouse(p: &mut Painter, title: &str, s: &E9Settings, led_open: bool) {
     p.text(title, PAD + 30, 16, 20, 600, text);
 
     // DPI levels
-    p.text("DPI", PAD, 62, 12, 400, dim);
+    p.text(t("DPI"), PAD, 62, 12, 400, dim);
     let n = e9::LEVELS as i32;
     let cw = (W - 2 * PAD - (n - 1) * 6) / n;
     for i in 0..e9::LEVELS {
@@ -516,13 +563,13 @@ fn render_mouse(p: &mut Painter, title: &str, s: &E9Settings, led_open: bool) {
         chip(p, x, 84, x + cw, 114, &s.dpi[i].to_string(), s.active as usize == i, enabled, Hit::MDpiLevel(i));
     }
     let a = s.active as usize;
-    p.text(format!("Nível {}", a + 1), PAD, 126, 13, 400, text);
+    p.text(format!("{} {}", t("Nível"), a + 1), PAD, 126, 13, 400, text);
     p.text_c(format!("{} DPI", s.dpi[a]), W - PAD - 90, 126, 90, 13, 600, sub);
     hslider(p, M_DPI_SLIDER_Y, dpi_frac(s.dpi[a]), Hit::MDpi);
     p.hline(PAD, W - PAD, 178, sep);
 
     // Polling rate
-    p.text("Taxa de atualização (Hz)", PAD, 188, 12, 400, dim);
+    p.text(t("Taxa de atualização (Hz)"), PAD, 188, 12, 400, dim);
     let cw = (W - 2 * PAD - 3 * 8) / 4;
     for (i, (label, code)) in e9::POLLING.iter().enumerate() {
         let (col, row) = ((i % 4) as i32, (i / 4) as i32);
@@ -533,12 +580,12 @@ fn render_mouse(p: &mut Painter, title: &str, s: &E9Settings, led_open: bool) {
     p.hline(PAD, W - PAD, 288, sep);
 
     // Sensor
-    p.text("Sensor", PAD, 298, 12, 400, dim);
-    p.text("Altura de levantamento", PAD, 322, 13, 400, text);
+    p.text(t("Sensor"), PAD, 298, 12, 400, dim);
+    p.text(t("Altura de levantamento"), PAD, 322, 13, 400, text);
     let x2 = W - PAD - 52;
     let x1 = x2 - 58;
-    chip(p, x1, 316, x1 + 52, 342, "1 mm", s.lod_mm == 1, true, Hit::MLod(1));
-    chip(p, x2, 316, x2 + 52, 342, "2 mm", s.lod_mm == 2, true, Hit::MLod(2));
+    chip(p, x1, 316, x1 + 52, 342, t("1 mm"), s.lod_mm == 1, true, Hit::MLod(1));
+    chip(p, x2, 316, x2 + 52, 342, t("2 mm"), s.lod_mm == 2, true, Hit::MLod(2));
     for (i, (label, on, hit)) in [
         ("Angle snap", s.angle_snap, Hit::MAngle),
         ("Motion sync", s.motion_sync, Hit::MMotion),
@@ -551,19 +598,19 @@ fn render_mouse(p: &mut Painter, title: &str, s: &E9Settings, led_open: bool) {
     p.hline(PAD, W - PAD, 446, sep);
 
     // Power
-    p.text("Energia", PAD, 456, 12, 400, dim);
-    p.text("Dormir após", PAD, 478, 13, 400, text);
+    p.text(t("Energia"), PAD, 456, 12, 400, dim);
+    p.text(t("Dormir após"), PAD, 478, 13, 400, text);
     p.text_c(format!("{} min", s.sleep_min), W - PAD - 70, 478, 70, 13, 600, sub);
     hslider(p, M_SLEEP_SLIDER_Y, sleep_frac(s.sleep_min), Hit::MSleep);
-    p.text("Acordar ao mover", PAD, 530, 13, 400, text);
+    p.text(t("Acordar ao mover"), PAD, 530, 13, 400, text);
     switch(p, W - PAD - 40, 530, s.wake_on_move, Hit::MWake);
-    p.text("Apagar a luz em movimento", PAD, 560, 13, 400, text);
+    p.text(t("Apagar a luz em movimento"), PAD, 560, 13, 400, text);
     switch(p, W - PAD - 40, 560, s.light_off_moving, Hit::MLightOff);
     p.hline(PAD, W - PAD, 592, sep);
 
     // Lighting
-    p.text("Iluminação", PAD, 600, 12, 400, dim);
-    p.text("Efeito", PAD, 624, 13, 400, text);
+    p.text(t("Iluminação"), PAD, 600, 12, 400, dim);
+    p.text(t("Efeito"), PAD, 624, 13, 400, text);
     let (bx0, by0, bx1, by1) = LED_BOX;
     let hov = p.hit(bx0, by0, bx1, by1, Hit::MLedBox) || led_open;
     let hc = p.t.hover;
@@ -573,7 +620,7 @@ fn render_mouse(p: &mut Painter, title: &str, s: &E9Settings, led_open: bool) {
 
     // Colour swatches (used by the fixed effect; picking one switches to it)
     let fixed = s.led_mode == e9::LED_FIXED;
-    p.text("Cor", PAD, 666, 13, 400, if fixed { text } else { dim });
+    p.text(t("Cor"), PAD, 666, 13, 400, if fixed { text } else { dim });
     let n = e9::LED_COLORS.len() as i32;
     let x0 = W - PAD - n * 26 + 4;
     for (i, &c) in e9::LED_COLORS.iter().enumerate() {
@@ -616,8 +663,203 @@ fn render_mouse(p: &mut Painter, title: &str, s: &E9Settings, led_open: bool) {
     }
 }
 
+// ---------------------------------------------------------------- keyboard page
+
+const KB_H: i32 = 664;
+const KB_TOP: i32 = 82;
+const KB_ROW: i32 = 22;
+const K_OPT_Y: i32 = 318;
+const K_LED_BOX: (i32, i32, i32, i32) = (W - PAD - 170, 522, W - PAD, 550);
+const K_BRIGHT_Y: i32 = 592;
+const K_SPEED_Y: i32 = 640;
+const K_ITEM_H: i32 = 23;
+
+fn render_keyboard(p: &mut Painter, title: &str, v: &KbView) {
+    p.button(PAD - 8, 14, G_BACK, 14, Hit::Back);
+    let (text, dim, sub, sep, acc) = (p.t.text, p.t.dim, p.t.sub, p.t.sep, p.t.accent);
+    p.text(title, PAD + 30, 16, 20, 600, text);
+
+    match v.load {
+        KbLoad::Loading => { p.text(t("Lendo o teclado…"), PAD, 70, 13, 400, dim); return; }
+        KbLoad::Asleep => {
+            p.text(t("O teclado está dormindo."), PAD, 70, 13, 600, text);
+            p.text(t("Aperte qualquer tecla no FUN60 para continuar."), PAD, 92, 12, 400, dim);
+            return;
+        }
+        KbLoad::Failed => {
+            p.text(t("Não foi possível ler o teclado."), PAD, 70, 13, 400, dim);
+            chip(p, PAD, 96, PAD + 130, 124, t("Tentar de novo"), false, true, Hit::KRetry);
+            return;
+        }
+        KbLoad::Ready => {}
+    }
+
+    match v.notice {
+        Some(n) => p.text(n, PAD, 58, 12, 600, 0xF59E0B),
+        None => p.text(t("Camada Fn: escolha uma tecla"), PAD, 58, 12, 400, dim),
+    }
+    if v.notice.is_none() {
+        let lbl = if v.reset_armed { "Confirmar?" } else { "Restaurar tudo" };
+        chip(p, W - PAD - 104, 52, W - PAD, 76, lbl, v.reset_armed, true, Hit::KResetAll);
+    }
+
+    // Keyboard map (quarter-unit grid, 60 units per row).
+    let unit = (W - 2 * PAD) as f32 / 60.0;
+    for (r, row) in kbmap::ROWS.iter().enumerate() {
+        let mut acc_u = 0u32;
+        for &(idx, label, wq) in row.iter() {
+            let x0 = PAD + (acc_u as f32 * unit).round() as i32;
+            let x1 = PAD + ((acc_u + wq as u32) as f32 * unit).round() as i32 - 2;
+            acc_u += wq as u32;
+            let y0 = KB_TOP + r as i32 * KB_ROW;
+            let y1 = y0 + KB_ROW - 2;
+            let is_fn = idx == kbmap::FN_INDEX;
+            let has = v.fnmap.get(idx as usize).map_or(false, |a| *a != [0; 4]);
+            let selected = v.sel == idx;
+            let hovered = if is_fn { false } else { p.hit(x0, y0, x1, y1, Hit::KKey(idx)) };
+            let (bg, a, fg) = if selected { (acc, 1.0, 0xFFFFFF) }
+                else if is_fn { (p.t.hover, 0.18, text) }
+                else if has { (acc, if hovered { 0.45 } else { 0.28 }, text) }
+                else { (p.t.hover, if hovered { 0.14 } else { 0.06 }, dim) };
+            p.rrect(x0, y0, x1, y1, 3.0, bg, a);
+            p.text_c(label, x0, y0 + 4, x1 - x0, 9, if selected || has { 600 } else { 400 }, fg);
+        }
+    }
+    let ky = KB_TOP + 5 * KB_ROW + 6;
+
+    // Selected key
+    let sel = v.sel;
+    let cur = v.fnmap.get(sel as usize).copied().unwrap_or([0; 4]);
+    p.text(format!("Fn + {}", t(kbmap::key_label(sel))), PAD, ky + 4, 15, 600, text);
+    let name = if v.capture { t("Pressione a tecla ou atalho…").to_string() } else { kbmap::action_name(cur) };
+    p.text(name, PAD, ky + 26, 12, 400, if v.capture { acc } else { sub });
+    let is_default = cur == kbmap::default_fn(sel);
+    chip(p, W - PAD - 150, ky + 6, W - PAD - 78, ky + 32, t("Padrão"), false, !is_default, Hit::KRestore);
+    chip(p, W - PAD - 72, ky + 6, W - PAD, ky + 32, t("Nenhuma"), cur == [0; 4], true, Hit::KClear);
+
+    // Categories (2 rows x 3)
+    let cy = ky + 48;
+    let cw = (W - 2 * PAD - 2 * 8) / 3;
+    for (i, (label, _)) in kbmap::CATEGORIES.iter().enumerate() {
+        let (col, row) = ((i % 3) as i32, (i / 3) as i32);
+        let x = PAD + col * (cw + 8);
+        let y = cy + row * 32;
+        chip(p, x, y, x + cw, y + 26, label, v.cat == i, true, Hit::KCat(i));
+    }
+
+    // Options of the chosen category
+    let (_, items) = kbmap::CATEGORIES[v.cat];
+    if v.cat == 0 {
+        let lbl = if v.capture { "Cancelar gravação" } else { "Gravar tecla ou atalho" };
+        chip(p, PAD, K_OPT_Y, W - PAD, K_OPT_Y + 30, lbl, v.capture, true, Hit::KCapture);
+        p.text(t("Ou escolha uma tecla de navegação:"), PAD, K_OPT_Y + 38, 11, 400, dim);
+        let nw = (W - 2 * PAD - 4 * 6) / 5;
+        for (i, (label, hid)) in kbmap::NAV_KEYS.iter().enumerate() {
+            let (col, row) = ((i % 5) as i32, (i / 5) as i32);
+            let x = PAD + col * (nw + 6);
+            let y = K_OPT_Y + 58 + row * 32;
+            chip(p, x, y, x + nw, y + 26, label, cur == [0, 0, *hid, 0], true, Hit::KNav(i));
+        }
+        let wasd_on = kbmap::WASD_ARROWS.iter().all(|&(i, h)| v.fnmap.get(i as usize) == Some(&[0, 0, h, 0]));
+        chip(p, PAD, K_OPT_Y + 128, W - PAD, K_OPT_Y + 156, t("WASD como setas (Fn + W A S D)"), wasd_on, true, Hit::KWasd);
+    } else {
+        for (i, (label, a)) in items.iter().enumerate() {
+            let (col, row) = ((i % 3) as i32, (i / 3) as i32);
+            let x = PAD + col * (cw + 8);
+            let y = K_OPT_Y + row * 34;
+            chip(p, x, y, x + cw, y + 28, label, *a == cur, true, Hit::KOpt(i));
+        }
+    }
+    p.hline(PAD, W - PAD, 494, sep);
+
+    // Lighting (ready-made effects)
+    p.text(t("Iluminação"), PAD, 502, 12, 400, dim);
+    p.text(t("Efeito"), PAD, 528, 13, 400, text);
+    let (bx0, by0, bx1, by1) = K_LED_BOX;
+    let hov = p.hit(bx0, by0, bx1, by1, Hit::KLedBox) || v.led_open;
+    let hc = p.t.hover;
+    p.rrect(bx0, by0, bx1, by1, 6.0, hc, if hov { 0.12 } else { 0.06 });
+    p.text(kbmap::led_name(v.led.mode), bx0 + 10, by0 + 6, 13, 400, text);
+    p.glyph(G_DOWN, bx1 - 22, by0 + 9, 11, sub);
+    p.text(t("Brilho"), PAD, 566, 13, 400, text);
+    p.text_c(v.led.bright.min(4).to_string(), W - PAD - 40, 566, 40, 13, 600, sub);
+    hslider(p, K_BRIGHT_Y, v.led.bright.min(4) as f32 / 4.0, Hit::KBright);
+    let speed = 4u8.saturating_sub(v.led.speed_raw.min(4));
+    p.text(t("Velocidade"), PAD, 614, 13, 400, text);
+    p.text_c(speed.to_string(), W - PAD - 40, 614, 40, 13, 600, sub);
+    hslider(p, K_SPEED_Y, speed as f32 / 4.0, Hit::KSpeed);
+
+    if v.led_open {
+        p.flush_text();
+        let n = kbmap::LED_EFFECTS.len() as i32;
+        let (x0, x1) = (bx0, bx1);
+        let y1 = by0 - 6;
+        let y0 = y1 - n * K_ITEM_H - 8;
+        let menu_bg = if p.t.bg == 0x1C1C1C { 0x2B2B2B } else { 0xFFFFFF };
+        p.rrect(x0 - 1, y0 - 1, x1 + 1, y1 + 1, 8.0, sep, 1.0);
+        p.rrect(x0, y0, x1, y1, 7.0, menu_bg, 1.0);
+        for (i, (code, label)) in kbmap::LED_EFFECTS.iter().enumerate() {
+            let iy = y0 + 4 + i as i32 * K_ITEM_H;
+            if p.hit(x0, iy, x1, iy + K_ITEM_H, Hit::KLed(i)) {
+                let h = p.t.hover;
+                p.rrect(x0 + 4, iy, x1 - 4, iy + K_ITEM_H, 4.0, h, 0.10);
+            }
+            let cur = *code == v.led.mode;
+            let col = if cur { acc } else { text };
+            if cur { p.glyph(G_CHECK, x0 + 10, iy + 6, 11, col); }
+            p.text(*label, x0 + 28, iy + 3, 13, if cur { 600 } else { 400 }, col);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- settings page
+
+const ST_H: i32 = 430;
+
+fn render_settings(p: &mut Painter) {
+    p.button(PAD - 8, 14, G_BACK, 14, Hit::Back);
+    let (text, dim, sep) = (p.t.text, p.t.dim, p.t.sep);
+    p.text(t("Configurações"), PAD + 30, 16, 20, 600, text);
+
+    p.text(t("Geral"), PAD, 62, 12, 400, dim);
+    p.text(t("Iniciar com o Windows"), PAD, 88, 13, 400, text);
+    switch(p, W - PAD - 40, 88, settings::autostart_enabled(), Hit::SAutostart);
+    p.text(t("Mostrar desconectados"), PAD, 120, 13, 400, text);
+    switch(p, W - PAD - 40, 120, settings::show_disconnected(), Hit::SShowDisc);
+
+    let cw = (W - 2 * PAD - 3 * 6) / 4;
+    let row = |p: &mut Painter, y: i32, labels: &[(&'static str, bool, Hit)]| {
+        for (i, (label, on, hit)) in labels.iter().enumerate() {
+            let x = PAD + i as i32 * (cw + 6);
+            chip(p, x, y, x + cw, y + 28, t(label), *on, true, *hit);
+        }
+    };
+
+    p.text(t("Idioma"), PAD, 160, 13, 400, text);
+    let lang = settings::lang_choice();
+    let langs: Vec<(&'static str, bool, Hit)> = settings::LANG_CHOICES.iter().map(|&(l, v)| (l, lang == v, Hit::SLang(v))).collect();
+    row(p, 184, &langs);
+
+    p.text(t("Verificar bateria a cada"), PAD, 228, 13, 400, text);
+    let poll = settings::poll_secs();
+    let polls: Vec<(&'static str, bool, Hit)> = settings::POLL_CHOICES.iter().enumerate().map(|(i, &(l, v))| (l, poll == v, Hit::SPoll(i))).collect();
+    row(p, 252, &polls);
+
+    p.text(t("Aviso de bateria baixa"), PAD, 296, 13, 400, text);
+    let alert = settings::low_alert();
+    let alerts: Vec<(&'static str, bool, Hit)> = settings::ALERT_CHOICES.iter().enumerate().map(|(i, &(l, v))| (l, alert == v, Hit::SAlert(i))).collect();
+    row(p, 320, &alerts);
+
+    p.hline(PAD, W - PAD, 366, sep);
+    p.text(t("Sobre"), PAD, 376, 12, 400, dim);
+    p.text(format!("Peripherals Lobby  ·  {} {}", t("Versão"), env!("CARGO_PKG_VERSION")), PAD, 398, 13, 400, text);
+}
+
 fn height_of(f: &Fly) -> i32 {
-    match f.page { Page::Main => main_height(&f.data), Page::Headset => HS_H, Page::Mouse => MS_H }
+    match f.page {
+        Page::Main => main_height(&f.data), Page::Headset => HS_H, Page::Mouse => MS_H,
+        Page::Keyboard => KB_H, Page::Settings => ST_H,
+    }
 }
 
 fn render_fly(k: f32, f: &Fly, light: bool) -> (i32, i32, Vec<u32>, Vec<(RECT, Hit)>) {
@@ -626,6 +868,8 @@ fn render_fly(k: f32, f: &Fly, light: bool) -> (i32, i32, Vec<u32>, Vec<(RECT, H
         Page::Main => render_main(&mut p, &f.data),
         Page::Headset => render_headset(&mut p, &f.hs_title, &f.hs),
         Page::Mouse => render_mouse(&mut p, &f.m_title, &f.e9, f.led_open),
+        Page::Keyboard => render_keyboard(&mut p, &f.k_title, &f.kb),
+        Page::Settings => render_settings(&mut p),
     }
     p.finish()
 }
@@ -666,6 +910,8 @@ fn drag_to(f: &mut Fly, k: f32, x: i32, y: i32) {
     let (lx, ly) = (x as f32 / k, y as f32 / k);
     let frac = ((lx - SL_L as f32) / (SL_R - SL_L) as f32).clamp(0.0, 1.0);
     match f.drag {
+        Some(Hit::KBright) => { f.kb.led.bright = (frac * 4.0).round() as u8; return; }
+        Some(Hit::KSpeed) => { f.kb.led.speed_raw = 4 - (frac * 4.0).round() as u8; return; }
         Some(Hit::MDpi) => {
             let raw = e9::DPI_MIN as f32 + frac * (e9::DPI_MAX - e9::DPI_MIN) as f32;
             let v = ((raw / e9::DPI_STEP as f32).round() as u16 * e9::DPI_STEP).clamp(e9::DPI_MIN, e9::DPI_MAX);
@@ -696,7 +942,28 @@ fn drag_to(f: &mut Fly, k: f32, x: i32, y: i32) {
     }
 }
 
-enum Act { None, Refresh(fn()), Remove(fn(String), String), Audio(fn(AudioCmd), AudioCmd), E9(fn(E9Settings, Part), E9Settings, Part), Resize }
+enum Act { None, Refresh(fn()), Remove(fn(String), String), Audio(fn(AudioCmd), AudioCmd), E9(fn(E9Settings, Part), E9Settings, Part), Kb(fn(KbCmd), KbCmd), Resize }
+
+/// Fn-key capture: turn a physical key press (+ Ctrl/Shift/Alt) into an action.
+fn capture_key(f: &mut Fly, vk: usize, l: LPARAM) -> Option<Act> {
+    if !(f.page == Page::Keyboard && f.kb.capture) { return None; }
+    // Wait for the real key while modifiers are held.
+    if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) { return Some(Act::None); }
+    let scan = ((l >> 16) & 0xFF) as u32;
+    let ext = (l >> 24) & 1 == 1;
+    let Some(hid) = kbmap::scan_to_hid(scan, ext) else { return Some(Act::None) };
+    let mut mods = Vec::new();
+    unsafe {
+        if GetKeyState(0x11) < 0 { mods.push(224); }
+        if GetKeyState(0x10) < 0 { mods.push(225); }
+        if GetKeyState(0x12) < 0 { mods.push(226); }
+    }
+    let action = kbmap::combo(&mods, hid);
+    f.kb.capture = false;
+    let sel = f.kb.sel;
+    f.kb.fnmap[sel as usize] = action;
+    Some(Act::Kb(f.on_kb, KbCmd::SetFn(sel, action)))
+}
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     const WM_ACTIVATE: u32 = 0x0006;
@@ -729,16 +996,21 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             if w & 0xFFFF == 0 { hide(); }
             0
         }
-        WM_KEYDOWN => {
-            if w == 0x1B { hide(); }
+        WM_KEYDOWN | 0x0104 /*WM_SYSKEYDOWN*/ => {
+            let act = FLY.with(|f| f.borrow_mut().as_mut().and_then(|f| capture_key(f, w, l)));
+            match act {
+                Some(Act::Kb(cb, cmd)) => { InvalidateRect(h, std::ptr::null(), 0); cb(cmd); }
+                Some(_) => {}
+                None => if w == 0x1B { hide(); } else if m == 0x0104 { return DefWindowProcW(h, m, w, l); },
+            }
             0
         }
         WM_LBUTTONDOWN => {
             let k = window_scale(h);
             FLY.with(|f| {
                 if let Some(f) = f.borrow_mut().as_mut() {
-                    if f.led_open { return; }
-                    if let Some(hit @ (Hit::Band(_) | Hit::Sidetone | Hit::MDpi | Hit::MSleep)) = hit_at(&f.hits, x, y) {
+                    if f.led_open || f.kb.led_open { return; }
+                    if let Some(hit @ (Hit::Band(_) | Hit::Sidetone | Hit::MDpi | Hit::MSleep | Hit::KBright | Hit::KSpeed)) = hit_at(&f.hits, x, y) {
                         f.drag = Some(hit);
                         SetCapture(h);
                         drag_to(f, k, x, y);
@@ -778,6 +1050,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 if let Some(d) = f.drag.take() {
                     ReleaseCapture();
                     match d {
+                        Hit::KBright | Hit::KSpeed => return Act::Kb(f.on_kb, KbCmd::SetLed(f.kb.led)),
                         Hit::MDpi => return Act::E9(f.on_e9, f.e9.clone(), Part::Dpi),
                         Hit::MSleep => return Act::E9(f.on_e9, f.e9.clone(), Part::Power),
                         _ => {}
@@ -793,6 +1066,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 // An open effect list swallows any click outside it.
                 if f.led_open && !matches!(hit, Some(Hit::MLed(_) | Hit::MLedBox)) {
                     f.led_open = false;
+                    return Act::None;
+                }
+                if hit != Some(Hit::KResetAll) { f.kb.reset_armed = false; }
+                if f.kb.led_open && !matches!(hit, Some(Hit::KLed(_) | Hit::KLedBox)) {
+                    f.kb.led_open = false;
                     return Act::None;
                 }
                 let Some(hit) = hit else { return Act::None };
@@ -814,6 +1092,13 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                                 (f.on_audio)(AudioCmd::Read);
                             }
                             Panel::Mouse => { f.m_title = name; f.page = Page::Mouse; }
+                            Panel::Keyboard => {
+                                f.k_title = name;
+                                f.page = Page::Keyboard;
+                                f.kb.load = KbLoad::Loading;
+                                f.kb.capture = false;
+                                (f.on_kb)(KbCmd::Read);
+                            }
                             Panel::None => return Act::None,
                         }
                         Act::Resize
@@ -843,7 +1128,81 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                         Act::E9(f.on_e9, f.e9.clone(), Part::Led)
                     }
                     Hit::MDpi | Hit::MSleep => Act::None,
-                    Hit::Back => { f.page = Page::Main; f.hover = None; f.led_open = false; Act::Resize }
+                    Hit::KKey(i) => {
+                        f.kb.sel = i;
+                        f.kb.capture = false;
+                        f.kb.cat = kbmap::category_of(f.kb.fnmap[i as usize]);
+                        Act::None
+                    }
+                    Hit::KRestore | Hit::KClear | Hit::KOpt(_) => {
+                        let sel = f.kb.sel;
+                        let action = match hit {
+                            Hit::KRestore => kbmap::default_fn(sel),
+                            Hit::KClear => [0; 4],
+                            Hit::KOpt(i) => kbmap::CATEGORIES[f.kb.cat].1[i].1,
+                            _ => unreachable!(),
+                        };
+                        f.kb.capture = false;
+                        f.kb.fnmap[sel as usize] = action;
+                        if hit == Hit::KRestore { f.kb.cat = kbmap::category_of(action); }
+                        Act::Kb(f.on_kb, KbCmd::SetFn(sel, action))
+                    }
+                    Hit::KCat(i) => { f.kb.cat = i; f.kb.capture = false; Act::None }
+                    Hit::KCapture => { f.kb.capture = !f.kb.capture; Act::None }
+                    Hit::KLedBox => { f.kb.led_open = !f.kb.led_open; f.hover = None; Act::None }
+                    Hit::KLed(i) => {
+                        f.kb.led_open = false;
+                        f.hover = None;
+                        f.kb.led.mode = kbmap::LED_EFFECTS[i].0;
+                        Act::Kb(f.on_kb, KbCmd::SetLed(f.kb.led))
+                    }
+                    Hit::KRetry => { f.kb.load = KbLoad::Loading; Act::Kb(f.on_kb, KbCmd::Read) }
+                    Hit::Gear => { f.page = Page::Settings; f.hover = None; Act::Resize }
+                    Hit::SAutostart => { settings::set_autostart(!settings::autostart_enabled()); Act::None }
+                    Hit::SShowDisc => {
+                        settings::set_show_disconnected(!settings::show_disconnected());
+                        (f.on_settings)();
+                        Act::None
+                    }
+                    Hit::SLang(v) => { settings::set_lang_choice(v); (f.on_settings)(); Act::None }
+                    Hit::SPoll(i) => { settings::set_poll_secs(settings::POLL_CHOICES[i].1); Act::None }
+                    Hit::SAlert(i) => { settings::set_low_alert(settings::ALERT_CHOICES[i].1); Act::None }
+                    Hit::KNav(i) => {
+                        let sel = f.kb.sel;
+                        let action = [0, 0, kbmap::NAV_KEYS[i].1, 0];
+                        f.kb.capture = false;
+                        f.kb.fnmap[sel as usize] = action;
+                        Act::Kb(f.on_kb, KbCmd::SetFn(sel, action))
+                    }
+                    Hit::KWasd => {
+                        // Toggle: arrows on, or back to the factory actions of W/A/S/D.
+                        let on = kbmap::WASD_ARROWS.iter().all(|&(i, h)| f.kb.fnmap[i as usize] == [0, 0, h, 0]);
+                        let list: Vec<(u8, [u8; 4])> = kbmap::WASD_ARROWS.iter()
+                            .map(|&(i, h)| (i, if on { kbmap::default_fn(i) } else { [0, 0, h, 0] }))
+                            .collect();
+                        for &(i, a) in &list { f.kb.fnmap[i as usize] = a; }
+                        f.kb.capture = false;
+                        Act::Kb(f.on_kb, KbCmd::SetFnMany(list))
+                    }
+                    Hit::KResetAll => {
+                        if !f.kb.reset_armed {
+                            f.kb.reset_armed = true;
+                            Act::None
+                        } else {
+                            f.kb.reset_armed = false;
+                            f.kb.capture = false;
+                            let list: Vec<(u8, [u8; 4])> = (1..128u8)
+                                .filter(|&i| i != kbmap::FN_INDEX)
+                                .filter(|&i| f.kb.fnmap[i as usize] != kbmap::default_fn(i))
+                                .map(|i| (i, kbmap::default_fn(i)))
+                                .collect();
+                            for &(i, a) in &list { f.kb.fnmap[i as usize] = a; }
+                            f.kb.cat = kbmap::category_of(f.kb.fnmap[f.kb.sel as usize]);
+                            if list.is_empty() { Act::None } else { Act::Kb(f.on_kb, KbCmd::SetFnMany(list)) }
+                        }
+                    }
+                    Hit::KBright | Hit::KSpeed => Act::None,
+                    Hit::Back => { f.page = Page::Main; f.hover = None; f.led_open = false; f.kb.led_open = false; f.kb.capture = false; Act::Resize }
                     Hit::Preset(p) => {
                         if let Hs::Ready(s) = &mut f.hs {
                             s.preset = p;
@@ -872,6 +1231,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 Act::Remove(cb, key) => cb(key),
                 Act::Audio(cb, cmd) => cb(cmd),
                 Act::E9(cb, s, part) => cb(s, part),
+                Act::Kb(cb, cmd) => cb(cmd),
                 Act::Resize => FLY.with(|f| if let Some(f) = f.borrow().as_ref() { place(f, false) }),
                 Act::None => {}
             }
@@ -883,9 +1243,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
 
 // ---------------------------------------------------------------- public API
 
-pub fn init(inst: isize, on_refresh: fn(), on_remove: fn(String), on_audio: fn(AudioCmd), e9: E9Settings, on_e9: fn(E9Settings, Part)) {
+pub fn init(inst: isize, on_refresh: fn(), on_remove: fn(String), on_audio: fn(AudioCmd), e9: E9Settings, on_e9: fn(E9Settings, Part), on_kb: fn(KbCmd), on_settings: fn()) {
     unsafe {
-        let cls = wide("BatteryLobbyFlyout");
+        let cls = wide("PeripheralsLobbyFlyout");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, style: 0, lpfnWndProc: wndproc,
             cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: 0,
@@ -899,8 +1259,9 @@ pub fn init(inst: isize, on_refresh: fn(), on_remove: fn(String), on_audio: fn(A
         DwmSetWindowAttribute(hwnd, 33, &round as *const u32 as *const _, 4);
         FLY.with(|f| *f.borrow_mut() = Some(Fly {
             hwnd, data: Data::default(), page: Page::Main, hs: Hs::Loading, hs_title: String::new(),
-            e9, m_title: String::new(), led_open: false,
-            hidden_at: 0, hover: None, drag: None, hits: Vec::new(), on_refresh, on_remove, on_audio, on_e9,
+            e9, m_title: String::new(), led_open: false, kb: KbView::default(), k_title: String::new(),
+            hidden_at: 0, hover: None, drag: None, hits: Vec::new(), on_refresh, on_remove, on_audio, on_e9, on_kb,
+            on_settings,
         }));
     }
 }
@@ -917,6 +1278,35 @@ pub fn set_data(d: Data) {
                 }
             }
         }
+    });
+}
+
+/// Result from the keyboard settings thread.
+pub fn set_kb_event(ev: KbEvent) {
+    FLY.with(|f| {
+        let Ok(mut g) = f.try_borrow_mut() else { return };
+        let Some(f) = g.as_mut() else { return };
+        let ready = f.kb.load == KbLoad::Ready;
+        match ev {
+            KbEvent::Asleep => {
+                if ready { f.kb.notice = Some("Teclado dormindo: aperte uma tecla para aplicar"); }
+                else { f.kb.load = KbLoad::Asleep; }
+            }
+            KbEvent::Ready { fnmap, led } => {
+                f.kb.load = KbLoad::Ready;
+                f.kb.fnmap = fnmap;
+                f.kb.fnmap.resize(128, [0; 4]);
+                f.kb.led = led;
+                f.kb.notice = None;
+                f.kb.cat = kbmap::category_of(f.kb.fnmap[f.kb.sel as usize]);
+            }
+            KbEvent::Saved => f.kb.notice = None,
+            KbEvent::Failed => {
+                if ready { f.kb.notice = Some("Não foi possível salvar no teclado."); }
+                else { f.kb.load = KbLoad::Failed; }
+            }
+        }
+        unsafe { InvalidateRect(f.hwnd, std::ptr::null(), 0) };
     });
 }
 
@@ -944,6 +1334,8 @@ fn hide() {
                 f.hover = None;
                 f.drag = None;
                 f.led_open = false;
+                f.kb.led_open = false;
+                f.kb.capture = false;
                 f.page = Page::Main;
             }
         }
@@ -970,6 +1362,24 @@ unsafe fn place(f: &Fly, _at_cursor: bool) {
     DwmSetWindowAttribute(f.hwnd, 20, &dark as *const u32 as *const _, 4);
     SetWindowPos(f.hwnd, -1 /*TOPMOST*/, x, y, w, h, 0x40 | 0x10 /*SHOWWINDOW|NOACTIVATE*/);
     InvalidateRect(f.hwnd, std::ptr::null(), 0);
+}
+
+/// Open the panel directly on the settings page (tray menu).
+pub fn open_settings() {
+    let hwnd = FLY.with(|f| {
+        let mut g = f.borrow_mut();
+        let f = g.as_mut()?;
+        f.page = Page::Settings;
+        f.hover = None;
+        unsafe { place(f, true) };
+        Some(f.hwnd)
+    });
+    if let Some(h) = hwnd {
+        unsafe {
+            SetForegroundWindow(h);
+            InvalidateRect(h, std::ptr::null(), 0);
+        }
+    }
 }
 
 pub fn toggle() {
@@ -1000,8 +1410,50 @@ pub fn dump_sample(dir: &std::path::Path, rows: Vec<Row>, hs: HeadsetSettings) {
         hwnd: 0, data: Data { rows: Vec::new(), updated: "14:32".into(), refreshing: false }, page, hs,
         hs_title: "PULSE Elite".into(), hidden_at: 0, hover, drag: None, hits: Vec::new(),
         e9: E9Settings::default(), m_title: "Solakaka E9 Pro".into(), led_open: false,
-        on_refresh: || {}, on_remove: |_| {}, on_audio: |_| {}, on_e9: |_, _| {},
+        kb: KbView::default(), k_title: "MonsGeek FUN60".into(),
+        on_refresh: || {}, on_remove: |_| {}, on_audio: |_| {}, on_e9: |_, _| {}, on_kb: |_| {}, on_settings: || {},
     };
+    for (lang, code) in [(crate::i18n::Lang::Pt, "pt"), (crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Es, "es")] {
+        crate::i18n::set(lang);
+        let f = mk(Page::Settings, Hs::Loading, None);
+        let (w, h, px, _) = render_fly(1.0, &f, false);
+        crate::icon::write_bmp(&dir.join(format!("settings_{code}.bmp")), w as usize, h as usize, &px);
+    }
+    crate::i18n::set(crate::i18n::Lang::En);
+    {
+        let mut f = mk(Page::Main, Hs::Loading, None);
+        f.data.rows = rows.iter().map(|r| Row { key: r.key.clone(), glyph: r.glyph, name: r.name.clone(), conn_glyph: r.conn_glyph,
+            conn: crate::i18n::t(r.conn), state: match &r.state { RowState::Value { level, charging, stale_at } => RowState::Value { level: *level, charging: *charging, stale_at: stale_at.clone() },
+            RowState::Disconnected { last } => RowState::Disconnected { last: last.clone() }, RowState::NoData => RowState::NoData, RowState::Loading => RowState::Loading }, panel: r.panel }).collect();
+        let (w, h, px, _) = render_fly(1.0, &f, false);
+        crate::icon::write_bmp(&dir.join("main_en.bmp"), w as usize, h as usize, &px);
+    }
+    crate::i18n::set(crate::i18n::Lang::Es);
+    {
+        let mut f = mk(Page::Keyboard, Hs::Loading, None);
+        f.kb.load = KbLoad::Ready;
+        for (i, a) in kbmap::DEFAULT_FN.iter() { if *i != 0 { f.kb.fnmap[*i as usize] = *a; } }
+        f.kb.led = Led { mode: 1, speed_raw: 2, bright: 4, flags: 7, rgb: [180, 180, 180] };
+        let (w, h, px, _) = render_fly(1.0, &f, false);
+        crate::icon::write_bmp(&dir.join("keyboard_es.bmp"), w as usize, h as usize, &px);
+    }
+    crate::i18n::set(crate::i18n::Lang::Pt);
+    {
+        let mut fnmap = vec![[0u8; 4]; 128];
+        for (i, a) in kbmap::DEFAULT_FN.iter() { if *i != 0 { fnmap[*i as usize] = *a; } }
+        let led = Led { mode: 1, speed_raw: 2, bright: 4, flags: 7, rgb: [180, 180, 180] };
+        for (name, cat, open) in [("keyboard_dark", 2usize, false), ("keyboard_key", 0, false), ("keyboard_ledmenu", 2, true)] {
+            let mut f = mk(Page::Keyboard, Hs::Loading, Some(Hit::KKey(8)));
+            f.kb.load = KbLoad::Ready;
+            f.kb.fnmap = fnmap.clone();
+            f.kb.led = led;
+            f.kb.cat = cat;
+            f.kb.led_open = open;
+            if cat == 0 { f.kb.sel = 8; f.kb.capture = true; }
+            let (w, h, px, _) = render_fly(1.0, &f, false);
+            crate::icon::write_bmp(&dir.join(format!("{name}.bmp")), w as usize, h as usize, &px);
+        }
+    }
     for (name, light, open) in [("mouse_dark", false, false), ("mouse_light", true, false), ("mouse_ledmenu_dark", false, true)] {
         let mut f = mk(Page::Mouse, Hs::Loading, Some(if open { Hit::MLed(5) } else { Hit::MPoll(3) }));
         f.led_open = open;

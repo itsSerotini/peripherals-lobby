@@ -1,3 +1,3 @@
 [build]
 # Keep build output out of OneDrive.
-target-dir = "C:/Users/dud11/AppData/Local/Temp/battery-lobby-target"
+target-dir = "C:/Users/dud11/AppData/Local/Temp/peripherals-lobby-target"

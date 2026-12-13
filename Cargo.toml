@@ -1,11 +1,11 @@
 [package]
-name = "battery-lobby"
+name = "peripherals-lobby"
 version = "0.1.0"
 edition = "2021"
-description = "Tray app that shows the battery of 2.4 GHz devices"
+description = "Tray app for the battery and settings of 2.4 GHz peripherals"
 
 [[bin]]
-name = "BatteryLobby"
+name = "PeripheralsLobby"
 path = "src/main.rs"
 
 [[bin]]

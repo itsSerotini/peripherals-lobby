@@ -73,6 +73,7 @@ fn solakaka(all: &[HidInfo], out: &mut Vec<Found>) {
 /// GET_FEATURE returns `00 00 <level> ...`.
 fn monsgeek(all: &[HidInfo], out: &mut Vec<Found>) {
     let Some(info) = all.iter().find(|i| i.vid == 0x3151 && i.usage_page == 0xFFFF && i.usage == 0x0002 && i.feat_len >= 9) else { return };
+    let _bus = crate::kb::BUS.lock().unwrap_or_else(|e| e.into_inner());
     let mut poll = Poll::NoData;
     if let Some(dev) = Device::open(info) {
         let mut frame = vec![0u8; info.feat_len as usize];

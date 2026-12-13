@@ -20,6 +20,34 @@ fn monsgeek_frame(cmd: &[u8]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Wired keyboard exploration: probe kbwired <pid hex>
+    if args.get(1).map(|s| s.as_str()) == Some("kbwired") {
+        let pid = u16::from_str_radix(&args[2], 16).unwrap();
+        let all = enumerate(&[0x3151]);
+        for i in all.iter().filter(|i| i.pid == pid) {
+            println!("{:04X}:{:04X} page={:04X} usage={:04X} in={} out={} feat={}", i.vid, i.pid, i.usage_page, i.usage, i.in_len, i.out_len, i.feat_len);
+        }
+        let Some(info) = all.iter().find(|i| i.pid == pid && i.usage_page == 0xFFFF && i.usage == 2) else { println!("no FFFF:0002"); return };
+        let d = Device::open(info).expect("open");
+        for cmd in [0x8Fu8, 0xF7, 0x83, 0x84] {
+            let mut f = vec![0u8; 65];
+            f[1] = cmd;
+            let s: u8 = f[1..8].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+            f[8] = 0xFF - s;
+            let ok = d.set_feature_raw(&f);
+            unsafe { Sleep(60) };
+            let mut r = vec![0u8; 65];
+            let got = d.get_feature_raw(&mut r);
+            println!("cmd {cmd:02X} set={ok} get={got}: {}", hex(&r[1..24]));
+        }
+        // listen to vendor input collections for a few seconds
+        let devs: Vec<Device> = all.iter().filter(|i| i.pid == pid && i.usage_page >= 0xFF00 && i.in_len > 0).filter_map(Device::open).collect();
+        let end = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < end {
+            for d in &devs { if let Some(r) = d.read(200) { println!("in {:04X}/{:04X}: {}", d.info.usage_page, d.info.usage, hex(&r[..r.len().min(24)])); } }
+        }
+        return;
+    }
     // Single key test: probe kbone <index> <hid>  (writes, waits, reads, restores 0)
     if args.get(1).map(|s| s.as_str()) == Some("kbone") {
         let idx: u8 = args[2].parse().unwrap();
@@ -51,7 +79,7 @@ fn main() {
     // No-op write test: rewrite Fn+Esc and the LED with their current values, read back.
     if args.get(1).map(|s| s.as_str()) == Some("kbtest") {
         let Some(mut k) = kb::Kb::open() else { println!("keyboard not found"); return };
-        for _ in 0..600 { if k.status().map_or(false, |s| s.online) { break; } unsafe { hid::Sleep(100) }; }
+        for _ in 0..600 { if k.online() { break; } unsafe { hid::Sleep(100) }; }
         let led = k.read_led();
         println!("led before {led:?}");
         if let Some(l) = led { println!("write led same: {}", k.write_led(&l)); unsafe { hid::Sleep(200) }; println!("led after {:?}", k.read_led()); }
@@ -76,7 +104,7 @@ fn main() {
         println!("dongle={} status={:?}", k.is_dongle(), k.status());
         // Wait (up to 3 min) for the keyboard to wake up.
         for _ in 0..1800 {
-            if k.status().map_or(false, |s| s.online) { break; }
+            if k.online() { break; }
             unsafe { hid::Sleep(100) };
         }
         println!("now status={:?}", k.status());

@@ -135,7 +135,9 @@ static SEQ: AtomicU8 = AtomicU8::new(0x80);
 
 fn config_device() -> Option<Device> {
     let all = hid::enumerate(&[0x04F3]);
-    let info = all.iter().find(|i| i.pid == 0xE9AF && i.usage_page == 0x000A && i.feat_len > 0)?;
+    // Prefer the mouse on its cable (E9AE); otherwise go through the receiver (E9AF).
+    let pick = |pid: u16| all.iter().find(|i| i.pid == pid && i.usage_page == 0x000A && i.feat_len > 0);
+    let info = pick(0xE9AE).or_else(|| pick(0xE9AF))?;
     Device::open(info)
 }
 

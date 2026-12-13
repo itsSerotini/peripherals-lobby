@@ -293,7 +293,9 @@ impl PsLink {
                 out.push(Reading {
                     name: name_of(&d),
                     level: b.level.min(100),
-                    charging: b.charge_state == 1 || s.charging_battery != 0,
+                    // 1 = charging, 2 = full but still on the cable.
+                    charging: b.charge_state == 1 || b.charge_state == 2
+                        || s.charging_battery != 0 || s.powered_externally != 0,
                 });
             }
         }

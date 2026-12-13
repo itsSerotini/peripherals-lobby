@@ -16,6 +16,7 @@ pub const G_HEADSET: u16 = 0xE7F6;
 pub const G_MOUSE: u16 = 0xE962;
 pub const G_KEYBOARD: u16 = 0xE765;
 pub const G_USB: u16 = 0xE701; // wireless signal
+pub const G_CABLE: u16 = 0xE88E; // USB plug
 pub const G_PSLINK: u16 = 0xE945;
 const G_REFRESH: u16 = 0xE72C;
 const G_REMOVE: u16 = 0xE711;
@@ -27,6 +28,8 @@ pub enum RowState {
     Loading,
     Value { level: u8, charging: bool, stale_at: Option<String> },
     NoData,
+    /// On the USB cable, level unknown.
+    Charging,
     /// Not reachable; `last` = last known level and when it was read.
     Disconnected { last: Option<(u8, String)> },
 }
@@ -97,12 +100,18 @@ struct KbView {
     notice: Option<&'static str>,
     /// "Restaurar tudo" was clicked once; the next click confirms.
     reset_armed: bool,
+    /// Brightness to restore when leaving "Off" (which is Static at brightness 0).
+    prev_bright: u8,
 }
+
+/// "Off" is sent as Static with brightness 0: with the firmware's real Off mode
+/// the lighting engine stops and the connection indicator (Fn+R/T/Y/U) stays lit.
+fn led_is_off(l: &Led) -> bool { l.mode == 0 || l.bright == 0 }
 
 impl Default for KbView {
     fn default() -> Self {
         KbView { load: KbLoad::Loading, fnmap: vec![[0; 4]; 128], led: Led::default(), sel: 28, cat: 2,
-            capture: false, led_open: false, notice: None, reset_armed: false }
+            capture: false, led_open: false, notice: None, reset_armed: false, prev_bright: 4 }
     }
 }
 
@@ -324,6 +333,7 @@ fn render_main(p: &mut Painter, d: &Data) {
                 }
                 RowState::Loading => (None, "Lendo…".into(), p.t.dim),
                 RowState::NoData => (None, "Sem resposta (desligado ou dormindo)".into(), p.t.dim),
+                RowState::Charging => (None, "Carregando".into(), 0x22C55E),
                 RowState::Disconnected { last: None } => (None, "Desconectado".into(), p.t.dim),
                 RowState::Disconnected { last: Some((l, at)) } => (Some(*l), format!("{}  ·  {} {l}% {} {at}", t("Desconectado"), t("último"), t("às")), p.t.dim),
             };
@@ -779,7 +789,7 @@ fn render_keyboard(p: &mut Painter, title: &str, v: &KbView) {
     let hov = p.hit(bx0, by0, bx1, by1, Hit::KLedBox) || v.led_open;
     let hc = p.t.hover;
     p.rrect(bx0, by0, bx1, by1, 6.0, hc, if hov { 0.12 } else { 0.06 });
-    p.text(kbmap::led_name(v.led.mode), bx0 + 10, by0 + 6, 13, 400, text);
+    p.text(kbmap::led_name(if led_is_off(&v.led) { 0 } else { v.led.mode }), bx0 + 10, by0 + 6, 13, 400, text);
     p.glyph(G_DOWN, bx1 - 22, by0 + 9, 11, sub);
     p.text(t("Brilho"), PAD, 566, 13, 400, text);
     p.text_c(v.led.bright.min(4).to_string(), W - PAD - 40, 566, 40, 13, 600, sub);
@@ -804,7 +814,7 @@ fn render_keyboard(p: &mut Painter, title: &str, v: &KbView) {
                 let h = p.t.hover;
                 p.rrect(x0 + 4, iy, x1 - 4, iy + K_ITEM_H, 4.0, h, 0.10);
             }
-            let cur = *code == v.led.mode;
+            let cur = if led_is_off(&v.led) { *code == 0 } else { *code == v.led.mode };
             let col = if cur { acc } else { text };
             if cur { p.glyph(G_CHECK, x0 + 10, iy + 6, 11, col); }
             p.text(*label, x0 + 28, iy + 3, 13, if cur { 600 } else { 400 }, col);
@@ -1153,7 +1163,16 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                     Hit::KLed(i) => {
                         f.kb.led_open = false;
                         f.hover = None;
-                        f.kb.led.mode = kbmap::LED_EFFECTS[i].0;
+                        let code = kbmap::LED_EFFECTS[i].0;
+                        if code == 0 {
+                            // Off = Static at brightness 0 (see led_is_off).
+                            if f.kb.led.bright > 0 { f.kb.prev_bright = f.kb.led.bright; }
+                            f.kb.led.mode = 1;
+                            f.kb.led.bright = 0;
+                        } else {
+                            if f.kb.led.mode == 0 || f.kb.led.bright == 0 { f.kb.led.bright = f.kb.prev_bright.max(1); }
+                            f.kb.led.mode = code;
+                        }
                         Act::Kb(f.on_kb, KbCmd::SetLed(f.kb.led))
                     }
                     Hit::KRetry => { f.kb.load = KbLoad::Loading; Act::Kb(f.on_kb, KbCmd::Read) }
@@ -1424,7 +1443,7 @@ pub fn dump_sample(dir: &std::path::Path, rows: Vec<Row>, hs: HeadsetSettings) {
         let mut f = mk(Page::Main, Hs::Loading, None);
         f.data.rows = rows.iter().map(|r| Row { key: r.key.clone(), glyph: r.glyph, name: r.name.clone(), conn_glyph: r.conn_glyph,
             conn: crate::i18n::t(r.conn), state: match &r.state { RowState::Value { level, charging, stale_at } => RowState::Value { level: *level, charging: *charging, stale_at: stale_at.clone() },
-            RowState::Disconnected { last } => RowState::Disconnected { last: last.clone() }, RowState::NoData => RowState::NoData, RowState::Loading => RowState::Loading }, panel: r.panel }).collect();
+            RowState::Disconnected { last } => RowState::Disconnected { last: last.clone() }, RowState::NoData => RowState::NoData, RowState::Loading => RowState::Loading, RowState::Charging => RowState::Charging }, panel: r.panel }).collect();
         let (w, h, px, _) = render_fly(1.0, &f, false);
         crate::icon::write_bmp(&dir.join("main_en.bmp"), w as usize, h as usize, &px);
     }

@@ -42,11 +42,25 @@ pub struct Kb {
 fn sleep(ms: u32) { unsafe { hid::Sleep(ms) } }
 
 impl Kb {
+    /// Every reachable path to the keyboard (USB cable and/or 2.4 GHz dongle).
+    pub fn open_all() -> Vec<Kb> {
+        hid::enumerate(&[0x3151]).iter()
+            .filter(|i| i.usage_page == 0xFFFF && i.usage == 0x0002 && i.feat_len >= 65)
+            .filter_map(Kb::from_info)
+            .collect()
+    }
+
+    /// Prefer the cable: it answers directly and never sleeps.
     pub fn open() -> Option<Kb> {
-        let all = hid::enumerate(&[0x3151]);
-        let info = all.iter().find(|i| i.usage_page == 0xFFFF && i.usage == 0x0002 && i.feat_len >= 65)?;
+        let mut all = Kb::open_all();
+        let i = all.iter().position(|k| !k.dongle).unwrap_or(0);
+        (!all.is_empty()).then(|| all.swap_remove(i))
+    }
+
+    pub fn from_info(info: &hid::HidInfo) -> Option<Kb> {
         let dev = Device::open(info)?;
         let mut kb = Kb { dev, dongle: false, selected: false };
+        // Only the dongle answers F7; a wired keyboard just echoes it.
         kb.dongle = kb.status().map_or(false, |s| s.kind != 0);
         Some(kb)
     }

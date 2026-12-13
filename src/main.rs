@@ -103,6 +103,8 @@ fn load_known() -> Vec<Entry> {
     s.lines().filter_map(|l| {
         let f: Vec<&str> = l.split('\t').collect();
         if f.len() < 4 || f[0].is_empty() { return None; }
+        // Older builds saved the E9 Pro on its cable as a separate device.
+        if f[0] == "rx:04F3:E9AE" { return None; }
         Some(Entry {
             key: f[0].into(), kind: Kind::from_code(f[1]), conn: Conn::from_code(f[2]), name: f[3].into(),
             status: Status::Loading,
@@ -229,6 +231,7 @@ fn tooltip(ui: &Ui) -> String {
     for e in ui.entries.iter().filter(|e| e.status == Status::Connected) {
         any = true;
         let v = match e.level {
+            _ if e.conn == Conn::Usb => format!("⚡ {}", t("Carregando")),
             Some(l) if !e.stale => format!("{l}%{}", if e.charging { " ⚡" } else { "" }),
             Some(l) => format!("{l}% ?"),
             None => t("sem resposta").to_string(),
@@ -255,11 +258,14 @@ fn flyout_data(ui: &Ui) -> flyout::Data {
             key: e.key.clone(),
             glyph: match e.kind { Kind::Mouse => flyout::G_MOUSE, Kind::Keyboard => flyout::G_KEYBOARD, Kind::Headset => flyout::G_HEADSET },
             name: e.name.clone(),
-            conn_glyph: match e.conn { Conn::Rf24 => flyout::G_USB, Conn::PsLink => flyout::G_PSLINK },
-            conn: match e.conn { Conn::Rf24 => t("Receptor 2.4 GHz"), Conn::PsLink => "PS Link" },
+            conn_glyph: match e.conn { Conn::Rf24 => flyout::G_USB, Conn::PsLink => flyout::G_PSLINK, Conn::Usb => flyout::G_CABLE },
+            conn: match e.conn { Conn::Rf24 => t("Receptor 2.4 GHz"), Conn::PsLink => "PS Link", Conn::Usb => t("Cabo USB") },
             state: match (&e.status, e.level) {
                 (Status::Loading, _) => RowState::Loading,
                 (Status::Disconnected, l) => RowState::Disconnected { last: l.map(|l| (l, e.at.clone())) },
+                // On the cable no reliable level is available: just "charging".
+                (Status::Connected, _) if e.conn == Conn::Usb => RowState::Charging,
+                (Status::Connected, None) if e.charging => RowState::Charging,
                 (Status::Connected, None) => RowState::NoData,
                 (Status::Connected, Some(level)) => RowState::Value {
                     level, charging: e.charging, stale_at: e.stale.then(|| e.at.clone()),
@@ -273,7 +279,8 @@ fn flyout_data(ui: &Ui) -> flyout::Data {
 fn sync_tray(ui: &mut Ui, readd: bool, balloon: Option<String>) {
     let mut levels: Vec<Option<(u8, bool)>> = ui.entries.iter()
         .filter(|e| e.status == Status::Connected)
-        .map(|e| e.level.map(|l| (l, e.charging)))
+        // On the cable: a full blue (charging) pill instead of an unreliable level.
+        .map(|e| if e.conn == Conn::Usb { Some((100, true)) } else { e.level.map(|l| (l, e.charging)) })
         .take(MAX_PILLS).collect();
     if levels.is_empty() { levels = vec![None; 3]; }
     let new = icon::make(&levels, light_taskbar());
@@ -337,9 +344,18 @@ fn apply_scan(ui: &mut Ui) {
         let was_connected = e.status == Status::Connected;
         e.status = Status::Connected;
         match f.poll {
+            Poll::Usb { level } => {
+                // On the cable: charging. Keep the last level read wirelessly.
+                e.charging = true;
+                e.warned = false;
+                // No "seen at" while on the cable: the device is right there.
+                e.stale = false;
+                if let Some(l) = level { e.level = Some(l); e.at = now_hhmm(); }
+            }
             Poll::NoData => {
                 // Keep the last value only if it is from this connection.
                 if !was_connected { e.level = None; }
+                e.charging = false;
                 e.stale = e.level.is_some();
             }
             Poll::Value { level, charging } => {

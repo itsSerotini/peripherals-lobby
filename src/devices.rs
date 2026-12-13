@@ -8,21 +8,23 @@ use std::time::{Duration, Instant};
 pub enum Kind { Mouse, Keyboard, Headset }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Conn { Rf24, PsLink }
+pub enum Conn { Rf24, PsLink, Usb }
 
 impl Kind {
     pub fn code(self) -> &'static str { match self { Kind::Mouse => "m", Kind::Keyboard => "k", Kind::Headset => "h" } }
     pub fn from_code(s: &str) -> Kind { match s { "k" => Kind::Keyboard, "h" => Kind::Headset, _ => Kind::Mouse } }
 }
 impl Conn {
-    pub fn code(self) -> &'static str { match self { Conn::Rf24 => "r", Conn::PsLink => "p" } }
-    pub fn from_code(s: &str) -> Conn { if s == "p" { Conn::PsLink } else { Conn::Rf24 } }
+    pub fn code(self) -> &'static str { match self { Conn::Rf24 => "r", Conn::PsLink => "p", Conn::Usb => "u" } }
+    pub fn from_code(s: &str) -> Conn { match s { "p" => Conn::PsLink, "u" => Conn::Usb, _ => Conn::Rf24 } }
 }
 
 pub enum Poll {
     /// Receiver present but the device did not answer (asleep / off).
     NoData,
     Value { level: u8, charging: bool },
+    /// Plugged in by cable (charging); the level is only known if the cable reports it.
+    Usb { level: Option<u8> },
 }
 
 pub struct Found {
@@ -47,54 +49,68 @@ pub fn scan(ps: &mut Option<PsLink>) -> Vec<Found> {
     out
 }
 
-/// Solakaka E9 Pro (receiver 04F3:E9AF). The receiver pushes report 0x04 on
-/// usage page 0x000A about every 5 s: `04 01 02 12 <level> <charging> ...`
-fn solakaka(all: &[HidInfo], out: &mut Vec<Found>) {
-    let Some(info) = all.iter().find(|i| i.vid == 0x04F3 && i.usage_page == 0x000A && i.in_len >= 8) else { return };
-    let mut poll = Poll::NoData;
-    if let Some(dev) = Device::open(info) {
-        let end = Instant::now() + Duration::from_secs(7);
-        while let Some(left) = end.checked_duration_since(Instant::now()) {
-            let Some(r) = dev.read(left.as_millis() as u32) else { break };
-            if r.len() > 5 && r[0] == 0x04 && r[4] <= 100 {
-                poll = Poll::Value { level: r[4], charging: r[5] != 0 };
-                break;
-            }
-        }
+/// Solakaka E9 Pro: receiver 04F3:E9AF, or the mouse itself on the cable
+/// (04F3:E9AE). Both push report 0x04 on usage page 0x000A about every 5 s:
+/// `04 <linked> 02 <mode> <level> <charging> ...`. On the receiver `linked` is
+/// 0 while the mouse isn't talking to it (cable, off, asleep): its level is stale.
+pub const E9_RECEIVER: u16 = 0xE9AF;
+pub const E9_WIRED: u16 = 0xE9AE;
+
+fn read_e9_report(info: &HidInfo) -> Option<Vec<u8>> {
+    let dev = Device::open(info)?;
+    let end = Instant::now() + Duration::from_secs(7);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        let r = dev.read(left.as_millis() as u32)?;
+        if r.len() > 5 && r[0] == 0x04 && r[4] <= 100 { return Some(r); }
     }
+    None
+}
+
+fn solakaka(all: &[HidInfo], out: &mut Vec<Found>) {
+    let find = |pid: u16| all.iter().find(|i| i.vid == 0x04F3 && i.pid == pid && i.usage_page == 0x000A && i.in_len >= 8);
+    let (conn, poll) = if find(E9_WIRED).is_some() {
+        // On the cable the level is inflated by the charging voltage (it reads ~99%
+        // whatever the charge), so it is not reported; only "charging".
+        (Conn::Usb, Poll::Usb { level: None })
+    } else if let Some(info) = find(E9_RECEIVER) {
+        let poll = match read_e9_report(info) {
+            Some(r) if r[1] != 0 => Poll::Value { level: r[4], charging: r[5] != 0 },
+            _ => Poll::NoData,
+        };
+        (Conn::Rf24, poll)
+    } else {
+        return;
+    };
     out.push(Found {
-        key: format!("rx:{:04X}:{:04X}", info.vid, info.pid), name: None,
-        default_name: "Solakaka E9 Pro".into(), kind: Kind::Mouse, conn: Conn::Rf24, poll,
+        key: "rx:04F3:E9AF".into(), name: None,
+        default_name: "Solakaka E9 Pro".into(), kind: Kind::Mouse, conn, poll,
     });
 }
 
 /// MonsGeek / Akko keyboards (VID 3151, any PID: it changes between modes).
 /// Feature report on FFFF:0002: send `F7` (bytes 1..=8 sum to 0xFF), then
 /// GET_FEATURE returns `00 00 <level> ...`.
+/// The keyboard can be reachable through its 2.4 GHz dongle and/or the USB
+/// cable. Over the cable it answers directly but has no battery query, so it is
+/// reported as charging (the panel keeps the last level read over 2.4 GHz).
 fn monsgeek(all: &[HidInfo], out: &mut Vec<Found>) {
-    let Some(info) = all.iter().find(|i| i.vid == 0x3151 && i.usage_page == 0xFFFF && i.usage == 0x0002 && i.feat_len >= 9) else { return };
+    if !all.iter().any(|i| i.vid == 0x3151 && i.usage_page == 0xFFFF && i.usage == 0x0002 && i.feat_len >= 65) { return; }
     let _bus = crate::kb::BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = crate::kb::Kb::open_all();
+    if paths.is_empty() { return; }
+    let wired = paths.iter().any(|k| !k.is_dongle());
     let mut poll = Poll::NoData;
-    if let Some(dev) = Device::open(info) {
-        let mut frame = vec![0u8; info.feat_len as usize];
-        frame[1] = 0xF7;
-        frame[8] = 0xFF - 0xF7;
-        for _ in 0..2 {
-            if dev.set_feature(&frame) {
-                unsafe { hid::Sleep(60) };
-                if let Some(b) = dev.get_feature(0) {
-                    if b.len() > 2 && (1..=100).contains(&b[2]) {
-                        poll = Poll::Value { level: b[2], charging: false };
-                        break;
-                    }
-                }
-            }
-            unsafe { hid::Sleep(150) };
+    if wired {
+        poll = Poll::Usb { level: None };
+    } else if let Some(s) = paths.iter().find_map(|k| k.status()) {
+        if (1..=100).contains(&s.battery) {
+            poll = Poll::Value { level: s.battery, charging: false };
         }
     }
     out.push(Found {
         key: "rx:3151".into(), name: None,
-        default_name: "MonsGeek FUN60".into(), kind: Kind::Keyboard, conn: Conn::Rf24, poll,
+        default_name: "MonsGeek FUN60".into(), kind: Kind::Keyboard,
+        conn: if wired { Conn::Usb } else { Conn::Rf24 }, poll,
     });
 }
 

@@ -1,193 +1,194 @@
 # Peripherals Lobby
 
 > [!WARNING]
-> **Use por sua conta e risco.** Este projeto conversa com o firmware dos periféricos usando
-> protocolos **não oficiais**, obtidos por engenharia reversa (código do driver do fabricante,
-> captura de tráfego USB e testes). Ele **grava configurações diretamente na memória dos
-> dispositivos** (EQ do headset, DPI/polling do mouse, camada Fn e LED do teclado).
+> **Use at your own risk.** This project talks to peripheral firmware through **unofficial**
+> protocols obtained by reverse engineering (the vendor driver's code, USB traffic captures and
+> testing). It **writes settings directly into the devices' memory** (headset EQ, mouse DPI/polling,
+> keyboard Fn layer and lighting).
 >
-> - Um comando errado pode deixar o dispositivo com uma configuração indesejada, que talvez só se
->   desfaça com o software original ou com um reset de fábrica.
-> - Atualizações de firmware podem mudar os protocolos sem aviso.
-> - As ferramentas de diagnóstico (`probe.exe`, `pstune.exe`) têm comandos que **gravam** no
->   dispositivo (veja [Como usar](#como-usar)).
-> - Projeto independente, **sem afiliação** com Sony, MonsGeek/Akko, Solakaka ou Delux. Marcas
->   pertencem aos respectivos donos.
-> - Sem garantia de qualquer tipo.
+> - A wrong command can leave a device with an unwanted configuration that may only be undone with
+>   the original software or a factory reset.
+> - Firmware updates may change the protocols without notice.
+> - The diagnostic tools (`probe.exe`, `pstune.exe`) include commands that **write** to the device
+>   (see [Usage](#usage)).
+> - Independent project, **not affiliated** with Sony, MonsGeek/Akko, Solakaka or Delux. Trademarks
+>   belong to their respective owners.
+> - No warranty of any kind.
 
-App de bandeja para Windows que mostra a **bateria de vários periféricos sem fio num único ícone** e
-reúne num só painel as **configurações** que normalmente exigem um app diferente por fabricante.
-Resolve o incômodo de abrir três softwares só para saber quanto de bateria resta em mouse, teclado e
-headset.
+A Windows tray app that shows the **battery of several wireless peripherals in a single icon** and
+brings together, in one panel, the **settings** that normally require a separate app per vendor.
+It removes the hassle of opening three different programs just to check how much battery is left in
+your mouse, keyboard and headset.
 
-![Plataforma](https://img.shields.io/badge/plataforma-Windows-0078D6) ![Linguagem](https://img.shields.io/badge/Rust-sem%20depend%C3%AAncias-orange)
+![Platform](https://img.shields.io/badge/platform-Windows-0078D6) ![Language](https://img.shields.io/badge/Rust-no%20dependencies-orange)
 
 ---
 
-## Funcionalidades principais
+## Key features
 
-- **Um ícone na bandeja** com uma "pílula" de nível por dispositivo conectado (verde/amarelo/vermelho,
-  azul carregando); tooltip com os valores.
-- **Painel "Dispositivos"** (estilo PlayStation Link): conectados/desconectados, último valor lido,
-  estado **Cabo USB · Carregando**, remoção de dispositivos antigos.
-- **Detecção automática** ao conectar/desconectar (em qualquer porta) e ao voltar da suspensão; nova
-  leitura a cada intervalo configurável.
-- **Aviso de bateria baixa** (notificação do Windows).
-- **Páginas de configuração por dispositivo:**
-  - **PULSE Elite:** presets de EQ (incl. *Volume+* e *Música*), EQ de 5 bandas no modo
-    *Personalizar*, retorno da própria voz (sidetone), mudo do microfone.
-  - **Solakaka E9 Pro:** DPI (6 níveis), polling 125–8000 Hz, altura de levantamento, angle snap,
-    motion sync, ripple control, energia e efeitos de LED.
-  - **MonsGeek/Akko FUN60:** remapeamento da **camada Fn** (gravar tecla/atalho, mídia, sistema,
-    iluminação, conexão, perfil, setas, *WASD como setas*, restaurar de fábrica) e efeitos de LED
-    prontos com brilho/velocidade.
-- **Idiomas:** português, inglês e espanhol (segue o idioma do Windows ou escolha manual).
-- **Configurações:** iniciar com o Windows, mostrar desconectados, idioma, intervalo de leitura,
-  limite do aviso de bateria.
-- **Leve:** executável único (~350 KB), ~2 MB de memória privada.
+- **One tray icon** with a level "pill" per connected device (green/yellow/red, blue while
+  charging); tooltip with the values.
+- **"Devices" panel** (PlayStation Link style): connected/disconnected, last reading,
+  **USB cable · Charging** state, removal of old devices.
+- **Automatic detection** when a device is plugged in or removed (on any port) and after resuming
+  from sleep; periodic refresh at a configurable interval.
+- **Low battery alert** (Windows notification).
+- **Per-device settings pages:**
+  - **PULSE Elite:** EQ presets (including *Volume+* and *Music*), 5-band EQ in *Custom* mode,
+    sidetone (hear your own voice), microphone mute.
+  - **Solakaka E9 Pro:** DPI (6 levels), 125–8000 Hz polling rate, lift-off distance, angle snap,
+    motion sync, ripple control, power options and lighting effects.
+  - **MonsGeek/Akko FUN60:** **Fn layer** remapping (record a key/shortcut, media, system, lighting,
+    connection, profile, arrows, *WASD as arrows*, factory reset) and built-in lighting effects with
+    brightness/speed.
+- **Languages:** Portuguese, English and Spanish (follows the Windows language or a manual choice).
+- **Settings:** start with Windows, show disconnected devices, language, refresh interval,
+  low battery alert threshold.
+- **Lightweight:** single executable (~350 KB), ~2 MB of private memory.
 
-### Dispositivos suportados
+### Supported devices
 
-| Dispositivo | Conexão | Bateria | Configurações |
+| Device | Connection | Battery | Settings |
 |---|---|---|---|
-| Sony PULSE Elite | Adaptador PlayStation Link | ✅ (via driver Sony) | ✅ |
-| Solakaka E9 Pro | Receptor 2.4 GHz / cabo USB | ✅ (no cabo: só "Carregando") | ✅ |
-| MonsGeek/Akko FUN60 (testado: FUN60 MAX) | Receptor 2.4 GHz / cabo USB | ✅ (no cabo: só "Carregando") | ✅ |
-| Mouses com receptor XCTECH `249A:5C2F` (testado: Delux M500) | Receptor 2.4 GHz | ✅ | — |
+| Sony PULSE Elite | PlayStation Link adapter | ✅ (via the Sony driver) | ✅ |
+| Solakaka E9 Pro | 2.4 GHz receiver / USB cable | ✅ (on the cable: "Charging" only) | ✅ |
+| MonsGeek/Akko FUN60 (tested: FUN60 MAX) | 2.4 GHz receiver / USB cable | ✅ (on the cable: "Charging" only) | ✅ |
+| Mice with the XCTECH `249A:5C2F` receiver (tested: Delux M500) | 2.4 GHz receiver | ✅ | — |
 
 ---
 
-## Tecnologias utilizadas
+## Tech stack
 
-- **Rust** (edição 2021), **sem crates externas** — chamadas Win32 declaradas à mão
+- **Rust** (2021 edition), **no external crates** — Win32 calls declared by hand
   (`user32`, `gdi32`, `shell32`, `advapi32`, `setupapi`, `hid`, `dwmapi`, `shcore`).
-- **Win32 HID** (`HidD_SetFeature`/`GetFeature`, relatórios de entrada) para mouse e teclado.
-- **`sony_pslink_api.dll`** (instalada pelo *PS Link Driver* da Sony) para o PULSE Elite.
-- Interface desenhada à mão: rasterizador próprio com antialiasing (`src/gfx.rs`) + texto GDI.
-- **PowerShell** para o script de instalação.
-- **C / MSVC 32-bit** apenas na ferramenta de captura `tools/hidspy` (opcional).
+- **Win32 HID** (`HidD_SetFeature`/`GetFeature`, input reports) for the mouse and keyboard.
+- **`sony_pslink_api.dll`** (installed by Sony's *PS Link Driver*) for the PULSE Elite.
+- Hand-drawn UI: custom anti-aliased rasterizer (`src/gfx.rs`) + GDI text.
+- **PowerShell** for the install script.
+- **C / 32-bit MSVC** only for the `tools/hidspy` capture tool (optional).
 
 ---
 
-## Pré-requisitos e instalação
+## Prerequisites and installation
 
-### Pré-requisitos
+### Prerequisites
 
 - **Windows 10/11 x64.**
-- **Rust** (toolchain `stable-x86_64-pc-windows-msvc`) — <https://rustup.rs>.
-- **Visual Studio Build Tools / Visual Studio 2022** com o workload de C++ (linker do MSVC).
-- Para o **PULSE Elite**: o **PS Link Driver** da Sony instalado (o app da Sony não precisa estar aberto).
-- Não há variáveis de ambiente.
+- **Rust** (`stable-x86_64-pc-windows-msvc` toolchain) — <https://rustup.rs>.
+- **Visual Studio Build Tools / Visual Studio 2022** with the C++ workload (MSVC linker).
+- For the **PULSE Elite**: Sony's **PS Link Driver** installed (the Sony app does not need to be running).
+- No environment variables are required.
 
-### Passo a passo
+### Step by step
 
 ```powershell
 git clone https://github.com/itsSerotini/peripherals-lobby.git
 cd peripherals-lobby
 ```
 
-1. **Compile:**
+1. **Build:**
 
    ```powershell
    cargo build --release
    ```
 
-2. **Copie os executáveis para `dist\`** (o instalador lê de lá):
+2. **Copy the executables to `dist\`** (the installer reads from there):
 
    ```powershell
    Copy-Item .\target\release\PeripheralsLobby.exe, .\target\release\probe.exe, .\target\release\pstune.exe .\dist\ -Force
    ```
 
-3. **Instale e inicie:**
+3. **Install and launch:**
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
 
-   O script copia o app para `%LOCALAPPDATA%\Programs\PeripheralsLobby`, inicia e mostra a entrada de
-   inicialização automática. Ele também encerra e remove a versão antiga (*Battery Lobby*), se existir.
+   The script copies the app to `%LOCALAPPDATA%\Programs\PeripheralsLobby`, launches it and prints the
+   startup entry. It also stops and removes the old version (*Battery Lobby*), if present.
 
-> **Dica:** no Windows 11 o ícone pode ficar na área oculta da bandeja. Fixe-o em
-> *Configurações → Personalização → Barra de tarefas → Outros ícones da bandeja*.
+> **Tip:** on Windows 11 the icon may end up in the hidden tray area. Pin it under
+> *Settings → Personalization → Taskbar → Other system tray icons*.
 
 ---
 
-## Como usar
+## Usage
 
-### No dia a dia
+### Day to day
 
-| Ação | Resultado |
+| Action | Result |
 |---|---|
-| Passar o mouse no ícone | Tooltip com a bateria de cada dispositivo |
-| Clique esquerdo | Abre o painel *Dispositivos* |
-| **›** numa linha | Abre a página de configuração do dispositivo |
-| **⚙** no rodapé do painel | Abre *Configurações* |
-| Clique direito | Menu: *Atualizar agora*, *Configurações*, *Sair* |
+| Hover the icon | Tooltip with each device's battery |
+| Left click | Opens the *Devices* panel |
+| **›** on a row | Opens that device's settings page |
+| **⚙** in the panel footer | Opens *Settings* |
+| Right click | Menu: *Refresh now*, *Settings*, *Exit* |
 
-As preferências ficam em `HKCU\Software\PeripheralsLobby`.
+Preferences are stored in `HKCU\Software\PeripheralsLobby`.
 
-### Linha de comando do app
+### App command line
 
 ```powershell
-PeripheralsLobby.exe --dump-icons    # gera amostras do ícone e do painel em .\icon-samples\
-PeripheralsLobby.exe --e9-selftest   # reenvia ao E9 Pro os ajustes salvos e grava e9-selftest.txt
+PeripheralsLobby.exe --dump-icons    # renders sample icons and panels to .\icon-samples\
+PeripheralsLobby.exe --e9-selftest   # resends the saved settings to the E9 Pro and writes e9-selftest.txt
 ```
 
-### Ferramentas de diagnóstico (`dist\`)
+### Diagnostic tools (`dist\`)
 
 > [!CAUTION]
-> Comandos marcados com ✏️ **gravam no dispositivo**.
+> Commands marked with ✏️ **write to the device**.
 
 ```powershell
-probe.exe [segundos] [VIDs em hex...]   # lista coleções HID e escuta relatórios (ex.: probe.exe 15 249A)
-probe.exe 1 04F3 feat                   # lê feature reports do receptor do E9 Pro (somente leitura)
-probe.exe kbread                        # lê id, LED e camada Fn do FUN60 (somente leitura)
-probe.exe kbwired <PID hex>             # explora o teclado conectado por cabo
-probe.exe kbtest                        # ✏️ regrava LED/Fn+Esc e restaura (teste)
-probe.exe kbwasd                        # ✏️ testa WASD→setas e restaura
-probe.exe kbone <índice> <HID>          # ✏️ grava uma tecla Fn e restaura
-probe.exe 1 3151 kb <bytes hex...>      # envia um comando ao FUN60 via receptor e lê a resposta
-probe.exe 1 04F3 e9 <cmd> <dados hex>   # ✏️ envia um comando ao E9 Pro
+probe.exe [seconds] [VIDs in hex...]    # lists HID collections and listens for reports (e.g. probe.exe 15 249A)
+probe.exe 1 04F3 feat                   # reads feature reports from the E9 Pro receiver (read-only)
+probe.exe kbread                        # reads the FUN60 id, lighting and Fn layer (read-only)
+probe.exe kbwired <PID hex>             # explores the keyboard connected by cable
+probe.exe kbtest                        # ✏️ rewrites lighting/Fn+Esc and restores them (test)
+probe.exe kbwasd                        # ✏️ tests WASD→arrows and restores
+probe.exe kbone <index> <HID>           # ✏️ writes one Fn key and restores it
+probe.exe 1 3151 kb <hex bytes...>      # sends a command to the FUN60 through the receiver and reads the reply
+probe.exe 1 04F3 e9 <cmd> <hex data>    # ✏️ sends a command to the E9 Pro
 
-pstune.exe                              # lê todos os ajustes do PULSE Elite
-pstune.exe set <req hex> <bytes hex>    # ✏️ envia um comando bruto ao PULSE Elite
+pstune.exe                              # reads all PULSE Elite settings
+pstune.exe set <req hex> <hex bytes>    # ✏️ sends a raw command to the PULSE Elite
 ```
 
 ---
 
-## Estrutura de pastas
+## Project structure
 
 ```text
 peripherals-lobby/
-├── Cargo.toml              # pacote e binários (PeripheralsLobby, probe, pstune)
-├── install.ps1             # instala em %LOCALAPPDATA%\Programs\PeripheralsLobby
-├── dist/                   # executáveis usados pelo instalador
+├── Cargo.toml              # package and binaries (PeripheralsLobby, probe, pstune)
+├── install.ps1             # installs to %LOCALAPPDATA%\Programs\PeripheralsLobby
+├── dist/                   # executables used by the installer
 ├── src/
-│   ├── main.rs             # bandeja, varredura periódica, threads de configuração
-│   ├── devices.rs          # detecção e leitura de bateria de cada dispositivo
-│   ├── flyout.rs           # painel e páginas de configuração
-│   ├── pslink.rs           # PULSE Elite via sony_pslink_api.dll
-│   ├── e9.rs               # protocolo do Solakaka E9 Pro
-│   ├── kb.rs / kbmap.rs    # protocolo e tabelas do MonsGeek FUN60
-│   ├── i18n.rs             # traduções PT/EN/ES
-│   ├── settings.rs         # preferências e inicialização com o Windows
-│   ├── hid.rs / win.rs     # FFI Win32 (HID, janelas, GDI, registro)
-│   ├── gfx.rs / icon.rs    # rasterizador e ícone da bandeja
+│   ├── main.rs             # tray, periodic scan, settings threads
+│   ├── devices.rs          # detection and battery reading for each device
+│   ├── flyout.rs           # panel and settings pages
+│   ├── pslink.rs           # PULSE Elite through sony_pslink_api.dll
+│   ├── e9.rs               # Solakaka E9 Pro protocol
+│   ├── kb.rs / kbmap.rs    # MonsGeek FUN60 protocol and tables
+│   ├── i18n.rs             # PT/EN/ES translations
+│   ├── settings.rs         # preferences and start with Windows
+│   ├── hid.rs / win.rs     # Win32 FFI (HID, windows, GDI, registry)
+│   ├── gfx.rs / icon.rs    # rasterizer and tray icon
 │   └── bin/
-│       ├── probe.rs        # diagnóstico HID
-│       └── pstune.rs       # diagnóstico do PULSE Elite
+│       ├── probe.rs        # HID diagnostics
+│       └── pstune.rs       # PULSE Elite diagnostics
 └── tools/
-    ├── hidspy/             # proxy hid.dll (C) usado para capturar o protocolo do E9 Pro
-    └── check-rename.ps1    # confere a migração Battery Lobby → Peripherals Lobby
+    ├── hidspy/             # proxy hid.dll (C) used to capture the E9 Pro protocol
+    └── check-rename.ps1    # checks the Battery Lobby → Peripherals Lobby migration
 ```
 
 ---
 
-## Contribuição
+## Contributing
 
-1. Abra uma *issue* descrevendo o dispositivo ou o problema:
+1. Open an *issue* describing the device or the problem:
    <https://github.com/itsSerotini/peripherals-lobby/issues>.
-2. Para **adicionar um dispositivo**, inclua a saída de `probe.exe 15 <VID>` (VID/PID, coleções HID e
-   relatórios) e como o software oficial lê a bateria, se souber.
-3. Faça um fork, crie uma branch, mantenha o projeto **sem dependências externas** e envie um *pull request*.
-4. Antes de enviar, compile com `cargo build --release` e revise o visual com `--dump-icons`.
+2. To **add a device**, include the output of `probe.exe 15 <VID>` (VID/PID, HID collections and
+   reports) and how the official software reads the battery, if you know.
+3. Fork the repo, create a branch, keep the project **free of external dependencies** and open a
+   *pull request*.
+4. Before submitting, build with `cargo build --release` and check the visuals with `--dump-icons`.

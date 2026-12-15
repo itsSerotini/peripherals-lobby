@@ -5,9 +5,100 @@ mod hid;
 mod pslink;
 #[path = "../kb.rs"]
 mod kb;
+#[path = "../u2.rs"]
+mod u2;
 
 use hid::*;
 use std::time::{Duration, Instant};
+
+/// 8BitDo Ultimate: `probe u2 read [file]`, `probe u2 write <file>`,
+/// `probe u2 trig <0|1> <start> <end>` (profile in use).
+fn u2_pids() -> Vec<(u16, u16, u16)> {
+    let mut v: Vec<(u16, u16, u16)> = enumerate(&[u2::VID]).iter().filter(|i| i.pid != 0x2056).map(|i| (i.pid, i.out_len, i.in_len)).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// `probe u2 knock`: knock, log every PID the controller/receiver takes for
+/// 8 s, and if a config interface shows up read info + config, then exit.
+fn u2_knock() {
+    println!("before: {:04X?}", u2_pids());
+    let t0 = Instant::now();
+    u2::knock_all();
+    let mut last = Vec::new();
+    let mut cfg_seen = false;
+    while t0.elapsed() < Duration::from_secs(8) {
+        let now = u2_pids();
+        if now != last { println!("{:>5} ms: {:04X?}", t0.elapsed().as_millis(), now); last = now.clone(); }
+        if now.iter().any(|p| u2::is_config(p.0)) { cfg_seen = true; break; }
+        unsafe { Sleep(150) };
+    }
+    if cfg_seen {
+        let Some(s) = u2::Session::open() else { println!("config iface present but open failed"); return };
+        println!("info {:?}", s.info());
+        match s.read_config() {
+            Some(c) => { let sl = c.slot(); println!("read ok: LT {:?} RT {:?} P1 {} P2 {}", c.trigger(sl, 0), c.trigger(sl, 1), u2::output_label(c.key(sl, 18)), u2::output_label(c.key(sl, 19))); }
+            None => println!("read failed"),
+        }
+        s.close();
+    } else if let Some(info) = enumerate(&[u2::VID]).into_iter().find(|i| i.pid == 0x3109 && i.out_len >= 64) {
+        // Receiver-only vendor mode: ask for info, then try the normal exit.
+        if let Some(d) = Device::open(&info) {
+            let mut c = vec![0u8; 64];
+            c[..5].copy_from_slice(&[0x81, 0x05, 0x00, 0x21, 0x01]);
+            d.write(&c);
+            let end = Instant::now() + Duration::from_millis(800);
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                match d.read(left.as_millis().max(1) as u32) { Some(r) => println!("3109 reply: {}", hex(&r[..r.len().min(16)])), None => break }
+            }
+            let mut c = vec![0u8; 64]; c[..6].copy_from_slice(&[0x81, 0x11, 0x04, 0x07, 0x00, 0x01]); d.write(&c);
+            unsafe { Sleep(15) };
+            let mut c = vec![0u8; 64]; c[..5].copy_from_slice(&[0x81, 0x05, 0x00, 0x51, 0x02]); d.write(&c);
+        }
+    }
+    unsafe { Sleep(3000) };
+    println!("after: {:04X?}", u2_pids());
+}
+
+fn u2_cmd(args: &[String]) {
+    if args.first().map(|a| a.as_str()) == Some("knock") { u2_knock(); return; }
+    let t0 = Instant::now();
+    let Some(s) = u2::Session::open() else { println!("controller not found / no config mode"); return };
+    println!("config mode after {} ms, info {:?}", t0.elapsed().as_millis(), s.info());
+    match args.first().map(|a| a.as_str()) {
+        Some("read") => match s.read_config() {
+            Some(c) => {
+                let sl = c.slot();
+                println!("profile {} | LT {:?} RT {:?} | LS {:?} RS {:?} | rumble {} {}", sl + 1,
+                    c.trigger(sl, 0), c.trigger(sl, 1), c.stick(sl, 0), c.stick(sl, 1), c.rumble(sl, 0), c.rumble(sl, 1));
+                for i in 0..20 { println!("  {:>5} -> {}", u2::INPUTS[i], u2::output_label(c.key(sl, i))); }
+                if let Some(f) = args.get(1) { std::fs::write(f, &c.raw).unwrap(); println!("saved {f}"); }
+            }
+            None => println!("read failed"),
+        },
+        Some("write") => {
+            let raw = std::fs::read(&args[1]).unwrap();
+            assert_eq!(raw.len(), u2::CFG_LEN);
+            println!("write: {}", s.write_config(&u2::Config { raw }));
+        }
+        Some("trig") => {
+            let side: usize = args[1].parse().unwrap();
+            let v = (args[2].parse().unwrap(), args[3].parse().unwrap());
+            if let Some(mut c) = s.read_config() {
+                let sl = c.slot();
+                println!("before {:?}", c.trigger(sl, side));
+                c.set_trigger(sl, side, v);
+                println!("write: {}", s.write_config(&c));
+                println!("after {:?}", s.read_config().map(|c| c.trigger(sl, side)));
+            }
+        }
+        _ => println!("usage: probe u2 read [file] | write <file> | trig <side> <start> <end>"),
+    }
+    let t1 = Instant::now();
+    s.close();
+    println!("closed in {} ms (total {} ms)", t1.elapsed().as_millis(), t0.elapsed().as_millis());
+}
 
 fn monsgeek_frame(cmd: &[u8]) -> Vec<u8> {
     // report id 0 + 64 bytes; bytes 0..7 sum to 0xFF (checksum at index 7)
@@ -20,6 +111,10 @@ fn monsgeek_frame(cmd: &[u8]) -> Vec<u8> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("u2") {
+        u2_cmd(&args[2..]);
+        return;
+    }
     // Wired keyboard exploration: probe kbwired <pid hex>
     if args.get(1).map(|s| s.as_str()) == Some("kbwired") {
         let pid = u16::from_str_radix(&args[2], 16).unwrap();

@@ -8,6 +8,7 @@ use crate::i18n::t;
 use crate::settings;
 use crate::gfx::Canvas;
 use crate::hid::wide;
+use crate::u2::{self, U2Cmd, U2Event};
 use crate::pslink::{mode, AudioCmd, HeadsetSettings, CUSTOM_PRESET, EQ_MAX, EQ_MIN, MODES};
 use crate::win::*;
 use std::cell::RefCell;
@@ -15,6 +16,7 @@ use std::cell::RefCell;
 pub const G_HEADSET: u16 = 0xE7F6;
 pub const G_MOUSE: u16 = 0xE962;
 pub const G_KEYBOARD: u16 = 0xE765;
+pub const G_GAMEPAD: u16 = 0xE7FC;
 pub const G_USB: u16 = 0xE701; // wireless signal
 pub const G_CABLE: u16 = 0xE88E; // USB plug
 pub const G_PSLINK: u16 = 0xE945;
@@ -30,6 +32,8 @@ pub enum RowState {
     NoData,
     /// On the USB cable, level unknown.
     Charging,
+    /// Connected, but the device never reports a battery level (8BitDo pad over 2.4 GHz).
+    Online,
     /// Not reachable; `last` = last known level and when it was read.
     Disconnected { last: Option<(u8, String)> },
 }
@@ -73,16 +77,18 @@ pub enum Hit {
     // keyboard
     KKey(u8), KRestore, KClear, KCat(usize), KOpt(usize), KCapture, KLedBox, KLed(usize), KBright, KSpeed, KRetry,
     KNav(usize), KWasd, KResetAll,
+    // gamepad (8BitDo): input, output, default, range slider (LT RT LS RS), rumble (side, level)
+    PKey(usize), POut(usize), PDefault, PRange(usize), PRumble(usize, u8), PRetry, PResetAll,
     // settings
     Gear, SAutostart, SShowDisc, SLang(u8), SPoll(usize), SAlert(usize),
 }
 
 /// Which settings page a row opens.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Panel { None, Headset, Mouse, Keyboard }
+pub enum Panel { None, Headset, Mouse, Keyboard, Gamepad }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Page { Main, Headset, Mouse, Keyboard, Settings }
+enum Page { Main, Headset, Mouse, Keyboard, Gamepad, Settings }
 
 #[derive(Clone, Copy, PartialEq)]
 enum KbLoad { Loading, Asleep, Ready, Failed }
@@ -115,6 +121,28 @@ impl Default for KbView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PadLoad { Loading, Ready, Failed, NotFound }
+
+/// 8BitDo controller page state. Every change is written as a whole config
+/// (a short session during which the controller is not a gamepad).
+struct PadView {
+    load: PadLoad,
+    cfg: Option<u2::Config>,
+    sel: usize,
+    saving: bool,
+    error: bool,
+    /// Handle being dragged on a range slider: 0 = start, 1 = end.
+    handle: usize,
+    reset_armed: bool,
+}
+
+impl Default for PadView {
+    fn default() -> Self {
+        PadView { load: PadLoad::Loading, cfg: None, sel: 0, saving: false, error: false, handle: 0, reset_armed: false }
+    }
+}
+
 struct Fly {
     hwnd: HWND,
     data: Data,
@@ -126,6 +154,8 @@ struct Fly {
     led_open: bool,
     kb: KbView,
     k_title: String,
+    pad: PadView,
+    p_title: String,
     hidden_at: u32,
     hover: Option<Hit>,
     drag: Option<Hit>,
@@ -135,6 +165,7 @@ struct Fly {
     on_audio: fn(AudioCmd),
     on_e9: fn(E9Settings, Part),
     on_kb: fn(KbCmd),
+    on_u2: fn(U2Cmd),
     on_settings: fn(),
 }
 
@@ -334,6 +365,7 @@ fn render_main(p: &mut Painter, d: &Data) {
                 RowState::Loading => (None, "Lendo…".into(), p.t.dim),
                 RowState::NoData => (None, "Sem resposta (desligado ou dormindo)".into(), p.t.dim),
                 RowState::Charging => (None, "Carregando".into(), 0x22C55E),
+                RowState::Online => (None, t("Conectado · sem leitura de bateria").into(), p.t.sub),
                 RowState::Disconnected { last: None } => (None, "Desconectado".into(), p.t.dim),
                 RowState::Disconnected { last: Some((l, at)) } => (Some(*l), format!("{}  ·  {} {l}% {} {at}", t("Desconectado"), t("último"), t("às")), p.t.dim),
             };
@@ -822,6 +854,146 @@ fn render_keyboard(p: &mut Painter, title: &str, v: &KbView) {
     }
 }
 
+// ---------------------------------------------------------------- gamepad page (8BitDo)
+
+const PAD_H: i32 = 730;
+const P_GRID_Y: i32 = 84;
+const P_CELL_H: i32 = 40;
+const P_SEL_Y: i32 = 272;
+const P_OUT_Y: i32 = 306;
+/// Range sliders: LT, RT, left stick, right stick.
+const P_RANGE_Y: [i32; 4] = [462, 506, 574, 618];
+const P_RUMBLE_Y: [i32; 2] = [662, 694];
+const P_RUMBLE_X: i32 = PAD + 96;
+
+fn range_max(i: usize) -> u8 { if i < 2 { u2::TRIG_MAX } else { u2::STICK_MAX } }
+
+fn range_get(c: &u2::Config, s: usize, i: usize) -> (u8, u8) {
+    if i < 2 { c.trigger(s, i) } else { c.stick(s, i - 2) }
+}
+
+fn range_set(c: &mut u2::Config, s: usize, i: usize, v: (u8, u8)) {
+    if i < 2 { c.set_trigger(s, i, v) } else { c.set_stick(s, i - 2, v) }
+}
+
+fn slider_x(v: u8, max: u8) -> i32 {
+    SL_L + ((SL_R - SL_L) as f32 * v as f32 / max as f32).round() as i32
+}
+
+/// Two-handle slider: active travel between `lo` and `hi` (0..=max).
+fn range_slider(p: &mut Painter, y: i32, lo: u8, hi: u8, max: u8, hit: Hit) {
+    p.hit(PAD - 4, y - 12, W - PAD + 4, y + 14, hit);
+    let (trk, acc) = (p.t.track, p.t.accent);
+    let (x0, x1) = (slider_x(lo, max), slider_x(hi, max));
+    p.rrect(SL_L, y, SL_R, y + 4, 2.0, trk, 1.0);
+    p.rrect(x0, y, x1, y + 4, 2.0, acc, 1.0);
+    for x in [x0, x1] {
+        p.rrect(x - 8, y - 6, x + 8, y + 10, 8.0, acc, 1.0);
+        p.rrect(x - 4, y - 2, x + 4, y + 6, 4.0, 0xFFFFFF, 1.0);
+    }
+}
+
+fn pct(v: u8, max: u8) -> u32 { (v as u32 * 100 + max as u32 / 2) / max as u32 }
+
+fn render_gamepad(p: &mut Painter, title: &str, v: &PadView) {
+    p.button(PAD - 8, 14, G_BACK, 14, Hit::Back);
+    let (text, dim, sub, sep, acc) = (p.t.text, p.t.dim, p.t.sub, p.t.sep, p.t.accent);
+    p.text(title, PAD + 30, 16, 20, 600, text);
+
+    let c = match (v.load, &v.cfg) {
+        (PadLoad::Ready, Some(c)) => c,
+        (PadLoad::Loading, _) | (PadLoad::Ready, None) => {
+            p.text(t("Lendo o controle…"), PAD, 70, 13, 400, dim);
+            p.text(t("Ele fica pausado por alguns segundos."), PAD, 92, 12, 400, dim);
+            return;
+        }
+        (PadLoad::NotFound, _) => {
+            p.text(t("Controle não encontrado."), PAD, 70, 13, 600, text);
+            p.text(t("Ligue-o (cabo ou receptor) e tente de novo."), PAD, 92, 12, 400, dim);
+            chip(p, PAD, 118, PAD + 130, 146, t("Tentar de novo"), false, true, Hit::PRetry);
+            return;
+        }
+        (PadLoad::Failed, _) => {
+            p.text(t("Não foi possível ler o controle."), PAD, 70, 13, 400, dim);
+            chip(p, PAD, 96, PAD + 130, 124, t("Tentar de novo"), false, true, Hit::PRetry);
+            return;
+        }
+    };
+    let s = c.slot();
+
+    if v.saving {
+        p.text(t("Gravando no controle…"), PAD, 58, 12, 600, 0xF59E0B);
+    } else if v.error {
+        p.text(t("Não foi possível salvar no controle."), PAD, 58, 12, 600, 0xF59E0B);
+    } else {
+        p.text(format!("{} {} · {}", t("Perfil"), s + 1, t("escolha um botão")), PAD, 58, 12, 400, dim);
+    }
+    let lbl = if v.reset_armed { t("Confirmar?") } else { t("Restaurar tudo") };
+    chip(p, W - PAD - 104, 52, W - PAD, 76, lbl, v.reset_armed, true, Hit::PResetAll);
+
+    // Inputs (5 x 4)
+    let cw = (W - 2 * PAD - 4 * 6) / 5;
+    for i in 0..20 {
+        let (col, row) = ((i % 5) as i32, (i / 5) as i32);
+        let x0 = PAD + col * (cw + 6);
+        let y0 = P_GRID_Y + row * (P_CELL_H + 6);
+        let (x1, y1) = (x0 + cw, y0 + P_CELL_H);
+        let hovered = p.hit(x0, y0, x1, y1, Hit::PKey(i));
+        let out = c.key(s, i);
+        let changed = out != u2::default_output(i);
+        let selected = v.sel == i;
+        let (bg, a) = if selected { (acc, 1.0) } else { (p.t.hover, if hovered { 0.14 } else { 0.06 }) };
+        p.rrect(x0, y0, x1, y1, 6.0, bg, a);
+        let fg = if selected { 0xFFFFFF } else { text };
+        p.text_c(u2::INPUTS[i], x0, y0 + 3, cw, 13, 600, fg);
+        let ofg = if selected { 0xFFFFFF } else if changed { acc } else { dim };
+        p.text_c(format!("→ {}", u2::output_label(out)), x0, y0 + 21, cw, 10, if changed { 600 } else { 400 }, ofg);
+    }
+
+    // Selected input
+    let cur = c.key(s, v.sel);
+    p.text(format!("{} → {}", u2::INPUTS[v.sel], u2::output_label(cur)), PAD, P_SEL_Y + 2, 15, 600, text);
+    chip(p, W - PAD - 72, P_SEL_Y, W - PAD, P_SEL_Y + 26, t("Padrão"), false, cur != u2::default_output(v.sel), Hit::PDefault);
+
+    // Outputs (7 per row)
+    let ow = (W - 2 * PAD - 6 * 6) / 7;
+    for (i, (label, bits)) in u2::OUTPUTS.iter().enumerate() {
+        let (col, row) = ((i % 7) as i32, (i / 7) as i32);
+        let x = PAD + col * (ow + 6);
+        let y = P_OUT_Y + row * 32;
+        chip(p, x, y, x + ow, y + 26, label, *bits == cur, true, Hit::POut(i));
+    }
+    p.hline(PAD, W - PAD, 408, sep);
+
+    // Triggers and sticks: active travel (dead zone at the start, max at the end)
+    let names = [t("Gatilho esquerdo (LT)"), t("Gatilho direito (RT)"), t("Analógico esquerdo"), t("Analógico direito")];
+    p.text(t("Gatilhos · zona morta e curso"), PAD, 416, 12, 400, dim);
+    p.text(t("Analógicos · zona morta e alcance"), PAD, 528, 12, 400, dim);
+    for i in 0..4 {
+        let (lo, hi) = range_get(c, s, i);
+        let max = range_max(i);
+        let y = P_RANGE_Y[i];
+        p.text(names[i], PAD, y - 26, 13, 400, text);
+        p.text_c(format!("{}% – {}%", pct(lo, max), pct(hi, max)), W - PAD - 100, y - 26, 100, 12, 600, sub);
+        range_slider(p, y, lo, hi, max, Hit::PRange(i));
+    }
+    p.hline(PAD, W - PAD, 632, sep);
+
+    // Rumble 0..5 per motor
+    p.text(t("Vibração"), PAD, 640, 12, 400, dim);
+    let rw = (W - PAD - P_RUMBLE_X - 5 * 5) / 6;
+    for side in 0..2 {
+        let y = P_RUMBLE_Y[side];
+        p.text(if side == 0 { t("Esquerda") } else { t("Direita") }, PAD, y + 4, 13, 400, text);
+        let cur = c.rumble(s, side);
+        for lv in 0..=u2::RUMBLE_STEPS {
+            let x = P_RUMBLE_X + lv as i32 * (rw + 5);
+            let label = if lv == 0 { t("Off") } else { ["", "1", "2", "3", "4", "5"][lv as usize] };
+            chip(p, x, y, x + rw, y + 24, label, lv == cur, true, Hit::PRumble(side, lv));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- settings page
 
 const ST_H: i32 = 430;
@@ -868,7 +1040,7 @@ fn render_settings(p: &mut Painter) {
 fn height_of(f: &Fly) -> i32 {
     match f.page {
         Page::Main => main_height(&f.data), Page::Headset => HS_H, Page::Mouse => MS_H,
-        Page::Keyboard => KB_H, Page::Settings => ST_H,
+        Page::Keyboard => KB_H, Page::Gamepad => PAD_H, Page::Settings => ST_H,
     }
 }
 
@@ -879,6 +1051,7 @@ fn render_fly(k: f32, f: &Fly, light: bool) -> (i32, i32, Vec<u32>, Vec<(RECT, H
         Page::Headset => render_headset(&mut p, &f.hs_title, &f.hs),
         Page::Mouse => render_mouse(&mut p, &f.m_title, &f.e9, f.led_open),
         Page::Keyboard => render_keyboard(&mut p, &f.k_title, &f.kb),
+        Page::Gamepad => render_gamepad(&mut p, &f.p_title, &f.pad),
         Page::Settings => render_settings(&mut p),
     }
     p.finish()
@@ -919,6 +1092,18 @@ fn hit_at(hits: &[(RECT, Hit)], x: i32, y: i32) -> Option<Hit> {
 fn drag_to(f: &mut Fly, k: f32, x: i32, y: i32) {
     let (lx, ly) = (x as f32 / k, y as f32 / k);
     let frac = ((lx - SL_L as f32) / (SL_R - SL_L) as f32).clamp(0.0, 1.0);
+    if let Some(Hit::PRange(i)) = f.drag {
+        let max = range_max(i);
+        let val = (frac * max as f32).round() as u8;
+        let handle = f.pad.handle;
+        if let Some(c) = f.pad.cfg.as_mut() {
+            let s = c.slot();
+            let (mut lo, mut hi) = range_get(c, s, i);
+            if handle == 0 { lo = val.min(hi.saturating_sub(1)); } else { hi = val.max(lo.saturating_add(1)).min(max); }
+            range_set(c, s, i, (lo, hi));
+        }
+        return;
+    }
     match f.drag {
         Some(Hit::KBright) => { f.kb.led.bright = (frac * 4.0).round() as u8; return; }
         Some(Hit::KSpeed) => { f.kb.led.speed_raw = 4 - (frac * 4.0).round() as u8; return; }
@@ -952,7 +1137,15 @@ fn drag_to(f: &mut Fly, k: f32, x: i32, y: i32) {
     }
 }
 
-enum Act { None, Refresh(fn()), Remove(fn(String), String), Audio(fn(AudioCmd), AudioCmd), E9(fn(E9Settings, Part), E9Settings, Part), Kb(fn(KbCmd), KbCmd), Resize }
+enum Act { None, Refresh(fn()), Remove(fn(String), String), Audio(fn(AudioCmd), AudioCmd), E9(fn(E9Settings, Part), E9Settings, Part), Kb(fn(KbCmd), KbCmd), U2(fn(U2Cmd), U2Cmd), Resize }
+
+/// Queue the edited controller config for writing.
+fn pad_write(f: &mut Fly) -> Act {
+    let Some(c) = f.pad.cfg.as_ref() else { return Act::None };
+    f.pad.saving = true;
+    f.pad.error = false;
+    Act::U2(f.on_u2, U2Cmd::Write(c.clone()))
+}
 
 /// Fn-key capture: turn a physical key press (+ Ctrl/Shift/Alt) into an action.
 fn capture_key(f: &mut Fly, vk: usize, l: LPARAM) -> Option<Act> {
@@ -1020,6 +1213,21 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             FLY.with(|f| {
                 if let Some(f) = f.borrow_mut().as_mut() {
                     if f.led_open || f.kb.led_open { return; }
+                    if let Some(Hit::PRange(i)) = hit_at(&f.hits, x, y) {
+                        if f.pad.saving { return; }
+                        // Grab the handle nearest to the click.
+                        if let Some(c) = f.pad.cfg.as_ref() {
+                            let (lo, hi) = range_get(c, c.slot(), i);
+                            let lx = (x as f32 / k).round() as i32;
+                            let (d0, d1) = ((lx - slider_x(lo, range_max(i))).abs(), (lx - slider_x(hi, range_max(i))).abs());
+                            f.pad.handle = if d0 < d1 || (d0 == d1 && lx < slider_x(lo, range_max(i))) { 0 } else { 1 };
+                        }
+                        f.drag = Some(Hit::PRange(i));
+                        SetCapture(h);
+                        drag_to(f, k, x, y);
+                        InvalidateRect(h, std::ptr::null(), 0);
+                        return;
+                    }
                     if let Some(hit @ (Hit::Band(_) | Hit::Sidetone | Hit::MDpi | Hit::MSleep | Hit::KBright | Hit::KSpeed)) = hit_at(&f.hits, x, y) {
                         f.drag = Some(hit);
                         SetCapture(h);
@@ -1061,6 +1269,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                     ReleaseCapture();
                     match d {
                         Hit::KBright | Hit::KSpeed => return Act::Kb(f.on_kb, KbCmd::SetLed(f.kb.led)),
+                        Hit::PRange(_) => return pad_write(f),
                         Hit::MDpi => return Act::E9(f.on_e9, f.e9.clone(), Part::Dpi),
                         Hit::MSleep => return Act::E9(f.on_e9, f.e9.clone(), Part::Power),
                         _ => {}
@@ -1079,6 +1288,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                     return Act::None;
                 }
                 if hit != Some(Hit::KResetAll) { f.kb.reset_armed = false; }
+                if hit != Some(Hit::PResetAll) { f.pad.reset_armed = false; }
                 if f.kb.led_open && !matches!(hit, Some(Hit::KLed(_) | Hit::KLedBox)) {
                     f.kb.led_open = false;
                     return Act::None;
@@ -1108,6 +1318,15 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                                 f.kb.load = KbLoad::Loading;
                                 f.kb.capture = false;
                                 (f.on_kb)(KbCmd::Read);
+                            }
+                            Panel::Gamepad => {
+                                f.p_title = name;
+                                f.page = Page::Gamepad;
+                                if f.pad.cfg.is_none() || !f.pad.saving {
+                                    f.pad.load = PadLoad::Loading;
+                                    f.pad.error = false;
+                                    (f.on_u2)(U2Cmd::Read);
+                                }
                             }
                             Panel::None => return Act::None,
                         }
@@ -1221,6 +1440,38 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                         }
                     }
                     Hit::KBright | Hit::KSpeed => Act::None,
+                    Hit::PKey(i) => { f.pad.sel = i; Act::None }
+                    Hit::POut(_) | Hit::PDefault | Hit::PRumble(..) | Hit::PResetAll if f.pad.saving => Act::None,
+                    Hit::POut(o) => {
+                        let sel = f.pad.sel;
+                        let Some(c) = f.pad.cfg.as_mut() else { return Act::None };
+                        let s = c.slot();
+                        c.set_key(s, sel, u2::OUTPUTS[o].1);
+                        pad_write(f)
+                    }
+                    Hit::PDefault => {
+                        let sel = f.pad.sel;
+                        let Some(c) = f.pad.cfg.as_mut() else { return Act::None };
+                        let s = c.slot();
+                        c.set_key(s, sel, u2::default_output(sel));
+                        pad_write(f)
+                    }
+                    Hit::PRumble(side, lv) => {
+                        let Some(c) = f.pad.cfg.as_mut() else { return Act::None };
+                        let s = c.slot();
+                        c.set_rumble(s, side, lv);
+                        pad_write(f)
+                    }
+                    Hit::PResetAll => {
+                        if !f.pad.reset_armed { f.pad.reset_armed = true; return Act::None; }
+                        f.pad.reset_armed = false;
+                        let Some(c) = f.pad.cfg.as_mut() else { return Act::None };
+                        let s = c.slot();
+                        c.reset_slot(s);
+                        pad_write(f)
+                    }
+                    Hit::PRetry => { f.pad.load = PadLoad::Loading; Act::U2(f.on_u2, U2Cmd::Read) }
+                    Hit::PRange(_) => Act::None,
                     Hit::Back => { f.page = Page::Main; f.hover = None; f.led_open = false; f.kb.led_open = false; f.kb.capture = false; Act::Resize }
                     Hit::Preset(p) => {
                         if let Hs::Ready(s) = &mut f.hs {
@@ -1251,6 +1502,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 Act::Audio(cb, cmd) => cb(cmd),
                 Act::E9(cb, s, part) => cb(s, part),
                 Act::Kb(cb, cmd) => cb(cmd),
+                Act::U2(cb, cmd) => cb(cmd),
                 Act::Resize => FLY.with(|f| if let Some(f) = f.borrow().as_ref() { place(f, false) }),
                 Act::None => {}
             }
@@ -1262,7 +1514,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
 
 // ---------------------------------------------------------------- public API
 
-pub fn init(inst: isize, on_refresh: fn(), on_remove: fn(String), on_audio: fn(AudioCmd), e9: E9Settings, on_e9: fn(E9Settings, Part), on_kb: fn(KbCmd), on_settings: fn()) {
+pub fn init(inst: isize, on_refresh: fn(), on_remove: fn(String), on_audio: fn(AudioCmd), e9: E9Settings, on_e9: fn(E9Settings, Part), on_kb: fn(KbCmd), on_u2: fn(U2Cmd), on_settings: fn()) {
     unsafe {
         let cls = wide("PeripheralsLobbyFlyout");
         let wc = WNDCLASSEXW {
@@ -1279,8 +1531,9 @@ pub fn init(inst: isize, on_refresh: fn(), on_remove: fn(String), on_audio: fn(A
         FLY.with(|f| *f.borrow_mut() = Some(Fly {
             hwnd, data: Data::default(), page: Page::Main, hs: Hs::Loading, hs_title: String::new(),
             e9, m_title: String::new(), led_open: false, kb: KbView::default(), k_title: String::new(),
+            pad: PadView::default(), p_title: String::new(),
             hidden_at: 0, hover: None, drag: None, hits: Vec::new(), on_refresh, on_remove, on_audio, on_e9, on_kb,
-            on_settings,
+            on_u2, on_settings,
         }));
     }
 }
@@ -1323,6 +1576,26 @@ pub fn set_kb_event(ev: KbEvent) {
             KbEvent::Failed => {
                 if ready { f.kb.notice = Some("Não foi possível salvar no teclado."); }
                 else { f.kb.load = KbLoad::Failed; }
+            }
+        }
+        unsafe { InvalidateRect(f.hwnd, std::ptr::null(), 0) };
+    });
+}
+
+/// Result from the 8BitDo controller thread.
+pub fn set_u2_event(ev: U2Event) {
+    FLY.with(|f| {
+        let Ok(mut g) = f.try_borrow_mut() else { return };
+        let Some(f) = g.as_mut() else { return };
+        match ev {
+            U2Event::Ready(c) => {
+                if f.drag.is_none() { f.pad.cfg = Some(c); }
+                f.pad.load = PadLoad::Ready;
+            }
+            U2Event::Saved => { f.pad.saving = false; f.pad.error = false; }
+            U2Event::Failed | U2Event::NotFound => {
+                if f.pad.saving { f.pad.saving = false; f.pad.error = true; }
+                else { f.pad.load = if matches!(ev, U2Event::NotFound) { PadLoad::NotFound } else { PadLoad::Failed }; }
             }
         }
         unsafe { InvalidateRect(f.hwnd, std::ptr::null(), 0) };
@@ -1430,7 +1703,8 @@ pub fn dump_sample(dir: &std::path::Path, rows: Vec<Row>, hs: HeadsetSettings) {
         hs_title: "PULSE Elite".into(), hidden_at: 0, hover, drag: None, hits: Vec::new(),
         e9: E9Settings::default(), m_title: "Solakaka E9 Pro".into(), led_open: false,
         kb: KbView::default(), k_title: "MonsGeek FUN60".into(),
-        on_refresh: || {}, on_remove: |_| {}, on_audio: |_| {}, on_e9: |_, _| {}, on_kb: |_| {}, on_settings: || {},
+        pad: PadView::default(), p_title: "8BitDo Ultimate".into(),
+        on_refresh: || {}, on_remove: |_| {}, on_audio: |_| {}, on_e9: |_, _| {}, on_kb: |_| {}, on_u2: |_| {}, on_settings: || {},
     };
     for (lang, code) in [(crate::i18n::Lang::Pt, "pt"), (crate::i18n::Lang::En, "en"), (crate::i18n::Lang::Es, "es")] {
         crate::i18n::set(lang);
@@ -1443,7 +1717,7 @@ pub fn dump_sample(dir: &std::path::Path, rows: Vec<Row>, hs: HeadsetSettings) {
         let mut f = mk(Page::Main, Hs::Loading, None);
         f.data.rows = rows.iter().map(|r| Row { key: r.key.clone(), glyph: r.glyph, name: r.name.clone(), conn_glyph: r.conn_glyph,
             conn: crate::i18n::t(r.conn), state: match &r.state { RowState::Value { level, charging, stale_at } => RowState::Value { level: *level, charging: *charging, stale_at: stale_at.clone() },
-            RowState::Disconnected { last } => RowState::Disconnected { last: last.clone() }, RowState::NoData => RowState::NoData, RowState::Loading => RowState::Loading, RowState::Charging => RowState::Charging }, panel: r.panel }).collect();
+            RowState::Disconnected { last } => RowState::Disconnected { last: last.clone() }, RowState::NoData => RowState::NoData, RowState::Loading => RowState::Loading, RowState::Charging => RowState::Charging, RowState::Online => RowState::Online }, panel: r.panel }).collect();
         let (w, h, px, _) = render_fly(1.0, &f, false);
         crate::icon::write_bmp(&dir.join("main_en.bmp"), w as usize, h as usize, &px);
     }
@@ -1479,6 +1753,26 @@ pub fn dump_sample(dir: &std::path::Path, rows: Vec<Row>, hs: HeadsetSettings) {
         if !open { f.e9.led_mode = e9::LED_FIXED; f.e9.led_rgb = 0x00FFFF; }
         let (w, h, px, _) = render_fly(1.0, &f, light);
         crate::icon::write_bmp(&dir.join(format!("{name}.bmp")), w as usize, h as usize, &px);
+    }
+    {
+        // Gamepad page with the config captured from the controller (P1->B, P2->L3, RT ends at 171).
+        let mut raw = vec![0xFFu8; u2::CFG_LEN];
+        raw[16..20].copy_from_slice(&[3, 0, 0, 0]);
+        let mut c = u2::Config { raw };
+        c.reset_slot(0);
+        c.set_key(0, 18, 0x1000);
+        c.set_key(0, 19, 0x2);
+        c.set_trigger(0, 1, (0, 171));
+        c.set_stick(0, 0, (19, 128));
+        c.set_rumble(0, 0, 3);
+        for (name, light, sel) in [("gamepad_dark", false, 18usize), ("gamepad_light", true, 3)] {
+            let mut f = mk(Page::Gamepad, Hs::Loading, Some(Hit::POut(1)));
+            f.pad.load = PadLoad::Ready;
+            f.pad.cfg = Some(c.clone());
+            f.pad.sel = sel;
+            let (w, h, px, _) = render_fly(1.0, &f, light);
+            crate::icon::write_bmp(&dir.join(format!("{name}.bmp")), w as usize, h as usize, &px);
+        }
     }
     let mut f = mk(Page::Main, Hs::Loading, Some(Hit::Open(3)));
     f.data.rows = rows;

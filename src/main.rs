@@ -1,4 +1,4 @@
-//! Peripherals Lobby — one tray icon with the battery of every 2.4 GHz device.
+//! Peripherals Lobby â€” one tray icon with the battery of every 2.4 GHz device.
 #![windows_subsystem = "windows"]
 
 mod devices;
@@ -11,6 +11,7 @@ mod kb;
 mod kbmap;
 mod i18n;
 mod settings;
+mod u2;
 
 use i18n::t;
 mod pslink;
@@ -184,6 +185,31 @@ fn send_kb(cmd: kb::KbCmd) {
     }
 }
 
+static U2_TX: OnceLock<Sender<u2::U2Cmd>> = OnceLock::new();
+static U2_EVENTS: Mutex<Vec<u2::U2Event>> = Mutex::new(Vec::new());
+const WM_U2: u32 = 0x8000 + 6;
+
+/// 8BitDo controller settings thread. Each command is a whole config-mode
+/// session (a few seconds without the gamepad), so queued writes are merged:
+/// only the newest config is sent.
+fn u2_worker(rx: std::sync::mpsc::Receiver<u2::U2Cmd>) {
+    while let Ok(mut cmd) = rx.recv() {
+        if matches!(cmd, u2::U2Cmd::Write(_)) {
+            std::thread::sleep(Duration::from_millis(400)); // let quick clicks pile up
+            while let Ok(next) = rx.try_recv() { cmd = next; }
+        }
+        let ev = u2::handle(cmd);
+        U2_EVENTS.lock().unwrap().push(ev);
+        unsafe { PostMessageW(HWND_G.load(Ordering::Relaxed), WM_U2, 0, 0) };
+    }
+}
+
+fn send_u2(cmd: u2::U2Cmd) {
+    if let Some(tx) = U2_TX.get() {
+        let _ = tx.send(cmd);
+    }
+}
+
 static E9_TX: OnceLock<Sender<(e9::E9Settings, e9::Part)>> = OnceLock::new();
 
 /// Mouse settings thread: sends each change and saves it (the mouse can't be read back).
@@ -212,7 +238,7 @@ fn request_refresh() {
     }
 }
 
-/// Called by the panel's ✕ button.
+/// Called by the panel's âœ• button.
 fn remove_device(key: String) {
     UI.with(|c| {
         let Ok(mut g) = c.try_borrow_mut() else { return };
@@ -231,13 +257,13 @@ fn tooltip(ui: &Ui) -> String {
     for e in ui.entries.iter().filter(|e| e.status == Status::Connected) {
         any = true;
         let v = match e.level {
-            _ if e.conn == Conn::Usb => format!("⚡ {}", t("Carregando")),
-            Some(l) if !e.stale => format!("{l}%{}", if e.charging { " ⚡" } else { "" }),
+            _ if e.conn == Conn::Usb => format!("âš¡ {}", t("Carregando")),
+            Some(l) if !e.stale => format!("{l}%{}", if e.charging { " âš¡" } else { "" }),
             Some(l) => format!("{l}% ?"),
-            None => t("sem resposta").to_string(),
+            None => if e.kind == Kind::Gamepad { t("conectado").to_string() } else { t("sem resposta").to_string() },
         };
         let line = format!("\n{}  {}", e.name, v);
-        if s.chars().count() + line.chars().count() > 126 { s.push_str("\n…"); break; }
+        if s.chars().count() + line.chars().count() > 126 { s.push_str("\nâ€¦"); break; }
         s.push_str(&line);
     }
     if !any { s.push('\n'); s.push_str(t("Nenhum dispositivo conectado")); }
@@ -254,9 +280,10 @@ fn flyout_data(ui: &Ui) -> flyout::Data {
             panel: if e.conn == Conn::PsLink { flyout::Panel::Headset }
                 else if e.key == "rx:04F3:E9AF" { flyout::Panel::Mouse }
                 else if e.key == "rx:3151" { flyout::Panel::Keyboard }
+                else if e.key == devices::U2_KEY { flyout::Panel::Gamepad }
                 else { flyout::Panel::None },
             key: e.key.clone(),
-            glyph: match e.kind { Kind::Mouse => flyout::G_MOUSE, Kind::Keyboard => flyout::G_KEYBOARD, Kind::Headset => flyout::G_HEADSET },
+            glyph: match e.kind { Kind::Mouse => flyout::G_MOUSE, Kind::Keyboard => flyout::G_KEYBOARD, Kind::Headset => flyout::G_HEADSET, Kind::Gamepad => flyout::G_GAMEPAD },
             name: e.name.clone(),
             conn_glyph: match e.conn { Conn::Rf24 => flyout::G_USB, Conn::PsLink => flyout::G_PSLINK, Conn::Usb => flyout::G_CABLE },
             conn: match e.conn { Conn::Rf24 => t("Receptor 2.4 GHz"), Conn::PsLink => "PS Link", Conn::Usb => t("Cabo USB") },
@@ -266,6 +293,7 @@ fn flyout_data(ui: &Ui) -> flyout::Data {
                 // On the cable no reliable level is available: just "charging".
                 (Status::Connected, _) if e.conn == Conn::Usb => RowState::Charging,
                 (Status::Connected, None) if e.charging => RowState::Charging,
+                (Status::Connected, None) if e.kind == Kind::Gamepad => RowState::Online,
                 (Status::Connected, None) => RowState::NoData,
                 (Status::Connected, Some(level)) => RowState::Value {
                     level, charging: e.charging, stale_at: e.stale.then(|| e.at.clone()),
@@ -389,7 +417,7 @@ fn context_menu(hwnd: HWND) {
         let m = CreatePopupMenu();
         let w = hid::wide(t("Atualizar agora"));
         AppendMenuW(m, 0, ID_REFRESH, w.as_ptr());
-        let w = hid::wide(t("Configurações"));
+        let w = hid::wide(t("ConfiguraÃ§Ãµes"));
         AppendMenuW(m, 0, ID_SETTINGS, w.as_ptr());
         AppendMenuW(m, 0x800, 0, std::ptr::null()); // separator
         let w = hid::wide(t("Sair"));
@@ -414,6 +442,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
     if m == WM_KB {
         let evs: Vec<kb::KbEvent> = std::mem::take(&mut *KB_EVENTS.lock().unwrap());
         for ev in evs { flyout::set_kb_event(ev); }
+        return 0;
+    }
+    if m == WM_U2 {
+        let evs: Vec<u2::U2Event> = std::mem::take(&mut *U2_EVENTS.lock().unwrap());
+        for ev in evs { flyout::set_u2_event(ev); }
         return 0;
     }
     if m == WM_RESYNC {
@@ -462,6 +495,7 @@ fn dump_samples() {
         row("b", flyout::G_KEYBOARD, "MonsGeek FUN60", flyout::G_USB, "Receptor 2.4 GHz", RowState::Value { level: 100, charging: false, stale_at: None }, flyout::Panel::None),
         row("c", flyout::G_MOUSE, "Mouse M500", flyout::G_USB, "Receptor 2.4 GHz", RowState::Disconnected { last: Some((92, "06:06".into())) }, flyout::Panel::None),
         row("d", flyout::G_HEADSET, "PULSE Elite", flyout::G_PSLINK, "PS Link", RowState::Value { level: 100, charging: false, stale_at: None }, flyout::Panel::Headset),
+        row("e", flyout::G_GAMEPAD, "8BitDo Ultimate", flyout::G_USB, "Receptor 2.4 GHz", RowState::Online, flyout::Panel::Gamepad),
     ];
     let hs = pslink::HeadsetSettings {
         name: "PULSE Elite".into(), preset: 2,
@@ -511,7 +545,7 @@ fn main() {
         // WM_DEVICECHANGE and TaskbarCreated broadcasts.
         let hwnd = CreateWindowExW(0x80 /*TOOLWINDOW*/, cls.as_ptr(), cls.as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, std::ptr::null_mut());
         HWND_G.store(hwnd, Ordering::Relaxed);
-        flyout::init(inst, request_refresh, remove_device, send_audio, e9::E9Settings::load(), send_e9, send_kb, settings_changed);
+        flyout::init(inst, request_refresh, remove_device, send_audio, e9::E9Settings::load(), send_e9, send_kb, send_u2, settings_changed);
         let tb = hid::wide("TaskbarCreated");
 
         let mut ui = Ui {
@@ -537,6 +571,9 @@ fn main() {
         let (etx, erx) = channel();
         let _ = E9_TX.set(etx);
         std::thread::Builder::new().stack_size(128 * 1024).spawn(move || e9_worker(erx)).unwrap();
+        let (utx, urx) = channel();
+        let _ = U2_TX.set(utx);
+        std::thread::Builder::new().stack_size(256 * 1024).spawn(move || u2_worker(urx)).unwrap();
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {

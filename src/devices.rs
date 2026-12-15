@@ -5,14 +5,14 @@ use crate::pslink::PsLink;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind { Mouse, Keyboard, Headset }
+pub enum Kind { Mouse, Keyboard, Headset, Gamepad }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Conn { Rf24, PsLink, Usb }
 
 impl Kind {
-    pub fn code(self) -> &'static str { match self { Kind::Mouse => "m", Kind::Keyboard => "k", Kind::Headset => "h" } }
-    pub fn from_code(s: &str) -> Kind { match s { "k" => Kind::Keyboard, "h" => Kind::Headset, _ => Kind::Mouse } }
+    pub fn code(self) -> &'static str { match self { Kind::Mouse => "m", Kind::Keyboard => "k", Kind::Headset => "h", Kind::Gamepad => "g" } }
+    pub fn from_code(s: &str) -> Kind { match s { "k" => Kind::Keyboard, "h" => Kind::Headset, "g" => Kind::Gamepad, _ => Kind::Mouse } }
 }
 impl Conn {
     pub fn code(self) -> &'static str { match self { Conn::Rf24 => "r", Conn::PsLink => "p", Conn::Usb => "u" } }
@@ -37,7 +37,7 @@ pub struct Found {
 }
 
 /// Vendor ids we know how to talk to (keeps enumeration cheap).
-const VIDS: [u16; 3] = [0x04F3, 0x3151, 0x249A];
+const VIDS: [u16; 4] = [0x04F3, 0x3151, 0x249A, crate::u2::VID];
 
 pub fn scan(ps: &mut Option<PsLink>) -> Vec<Found> {
     let all = hid::enumerate(&VIDS);
@@ -45,6 +45,7 @@ pub fn scan(ps: &mut Option<PsLink>) -> Vec<Found> {
     playstation(ps, &mut out);
     monsgeek(&all, &mut out);
     xctech(&all, &mut out);
+    ultimate(&all, &mut out);
     solakaka(&all, &mut out); // slowest (passive, up to 7 s) — last
     out
 }
@@ -164,4 +165,23 @@ fn playstation(ps: &mut Option<PsLink>, out: &mut Vec<Found>) {
             poll: Poll::Value { level: r.level, charging: r.charging },
         });
     }
+}
+
+/// 8BitDo Ultimate controller (see u2.rs): present as the XInput pad
+/// (2DC8:3106) or, while a settings session runs, as 2DC8:3012. Battery comes
+/// from XInput ("wired" on the cable).
+pub const U2_KEY: &str = "pad:2DC8:3106";
+
+fn ultimate(all: &[HidInfo], out: &mut Vec<Found>) {
+    let Some(pid) = crate::u2::present(all) else { return };
+    // No XInput battery query here: the scan runs on every device change
+    // (also while the receiver is still starting) and the user saw the
+    // receiver's driver fail after it; until that is ruled out, the scan only
+    // looks at the HID list and never talks to the controller.
+    let _ = pid;
+    let (conn, poll) = (Conn::Rf24, Poll::NoData);
+    out.push(Found {
+        key: U2_KEY.into(), name: None,
+        default_name: "8BitDo Ultimate".into(), kind: Kind::Gamepad, conn, poll,
+    });
 }

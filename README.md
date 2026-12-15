@@ -41,6 +41,10 @@ your mouse, keyboard and headset.
   - **MonsGeek/Akko FUN60:** **Fn layer** remapping (record a key/shortcut, media, system, lighting,
     connection, profile, arrows, *WASD as arrows*, factory reset) and built-in lighting effects with
     brightness/speed.
+  - **8BitDo Ultimate (2.4G / Bluetooth):** button remapping (including the P1/P2 back paddles),
+    trigger and stick dead zone / travel, vibration strength per motor, factory reset of the profile.
+    Works over the USB cable **and the 2.4 GHz receiver** (the vendor app only allows the cable).
+    The controller pauses for ~3–5 s while a change is written (it leaves gamepad mode to save).
 - **Languages:** Portuguese, English and Spanish (follows the Windows language or a manual choice).
 - **Settings:** start with Windows, show disconnected devices, language, refresh interval,
   low battery alert threshold.
@@ -54,6 +58,7 @@ your mouse, keyboard and headset.
 | Solakaka E9 Pro | 2.4 GHz receiver / USB cable | ✅ (on the cable: "Charging" only) | ✅ |
 | MonsGeek/Akko FUN60 (tested: FUN60 MAX) | 2.4 GHz receiver / USB cable | ✅ (on the cable: "Charging" only) | ✅ |
 | Mice with the XCTECH `249A:5C2F` receiver (tested: Delux M500) | 2.4 GHz receiver | ✅ | — |
+| 8BitDo Ultimate wireless controller for PC (`2DC8:3106`) | 2.4 GHz receiver / USB cable | — (not reported, neither by XInput nor by the vendor protocol) | ✅ (cable and receiver) |
 
 ---
 
@@ -148,6 +153,9 @@ probe.exe kbwasd                        # ✏️ tests WASD→arrows and restore
 probe.exe kbone <index> <HID>           # ✏️ writes one Fn key and restores it
 probe.exe 1 3151 kb <hex bytes...>      # sends a command to the FUN60 through the receiver and reads the reply
 probe.exe 1 04F3 e9 <cmd> <hex data>    # ✏️ sends a command to the E9 Pro
+probe.exe u2 read [file]                # reads the 8BitDo Ultimate config (switches it to config mode for ~3 s)
+probe.exe u2 write <file>               # ✏️ writes a saved 8BitDo config (1652 bytes) back
+probe.exe u2 trig <0|1> <start> <end>   # ✏️ sets a trigger range (0..255) and reads it back
 
 pstune.exe                              # reads all PULSE Elite settings
 pstune.exe set <req hex> <hex bytes>    # ✏️ sends a raw command to the PULSE Elite

@@ -1,0 +1,8 @@
+LIBRARY hid
+EXPORTS
+    HidD_GetAttributes
+    HidD_GetFeature
+    HidD_GetHidGuid
+    HidD_GetInputReport
+    HidD_SetFeature
+    HidD_SetOutputReport

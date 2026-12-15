@@ -210,10 +210,6 @@ peripherals-lobby/
 Push a version tag; `.github/workflows/release.yml` builds on Windows and attaches the zip and the exe
 to a new GitHub Release:
 
-```powershell
-git tag v1.0.0
-git push origin v1.0.0
-```
 
 ## Contributing
 

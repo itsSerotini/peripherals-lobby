@@ -4,3 +4,10 @@ handoff.md
 /target/
 # Local build settings (e.g. target-dir outside OneDrive)
 .cargo/config.toml
+
+# hidspy build outputs (hidreal.dll is a copy of Windows hid.dll: never commit)
+/tools/hidspy/out2/
+/tools/hidspy/*.dll
+/tools/hidspy/*.exp
+/tools/hidspy/*.lib
+/tools/hidspy/*.obj

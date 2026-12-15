@@ -74,7 +74,18 @@ your mouse, keyboard and headset.
 
 ---
 
-## Prerequisites and installation
+## Download (no build needed)
+
+1. Grab the latest **`PeripheralsLobby-vX.Y.Z.zip`** from the
+   [Releases page](https://github.com/itsSerotini/peripherals-lobby/releases/latest) and extract it.
+2. Right-click **`install.ps1`** → *Run with PowerShell* (or run
+   `powershell -ExecutionPolicy Bypass -File .\install.ps1` in that folder).
+
+Nothing else is needed: the exe only uses DLLs that ship with Windows 10/11 (the C runtime is linked
+statically). Only the **PULSE Elite** needs Sony's *PS Link Driver*. The exe is not code-signed, so
+Windows SmartScreen may warn on first run (*More info → Run anyway*).
+
+## Building from source
 
 ### Prerequisites
 
@@ -96,6 +107,9 @@ cd peripherals-lobby
    ```powershell
    cargo build --release
    ```
+
+   Release builds (GitHub Actions) set `RUSTFLAGS=-C target-feature=+crt-static` so the exe does not
+   need the Visual C++ Redistributable; plain `cargo build` links it dynamically.
 
 2. **Copy the executables to `dist\`** (the installer reads from there):
 
@@ -190,6 +204,16 @@ peripherals-lobby/
 ```
 
 ---
+
+### Publishing a release
+
+Push a version tag; `.github/workflows/release.yml` builds on Windows and attaches the zip and the exe
+to a new GitHub Release:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 ## Contributing
 

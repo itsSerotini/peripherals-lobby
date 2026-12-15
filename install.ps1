@@ -1,7 +1,9 @@
 # Instala o Peripherals Lobby em %LOCALAPPDATA%\Programs\PeripheralsLobby e inicia.
 # O próprio app se registra para iniciar com o Windows (desative em Configurações).
 $ErrorActionPreference = 'Stop'
-$src = Join-Path $PSScriptRoot 'dist\PeripheralsLobby.exe'
+# Release zip: the exe is next to this script; repository checkout: dist\.
+$src = Join-Path $PSScriptRoot 'PeripheralsLobby.exe'
+if (-not (Test-Path $src)) { $src = Join-Path $PSScriptRoot 'dist\PeripheralsLobby.exe' }
 $dir = Join-Path $env:LOCALAPPDATA 'Programs\PeripheralsLobby'
 
 # Versão antiga (Battery Lobby): encerra e remove.
